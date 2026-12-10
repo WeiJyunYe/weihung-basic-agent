@@ -1,36 +1,26 @@
 """Every pinned package source; `scripts/pi-pins.py` rewrites the versions in this file, so it imports nothing."""
 
-BRIDGE_SOURCE = "git:github.com/wayne930242/pi-claude-bridge@e3e93981c50e40244dddbddf1a9918f036e26b70"
+BRIDGE_SOURCE = "git:github.com/wayne930242/pi-claude-bridge@7dab7b515b0ae98506dd688efb57c2da6fa84e61"
 QUOTAS_SOURCE = "npm:@latentminds/pi-quotas@0.5.0"
-CLAUDE_RULES_SOURCE = "npm:pi-code@1.9.0"
-# Fork pin of giuseppecrj/pi-herdr-agents: upstream main (v3.11.0) merged with the
-# solutionSpace change of closed PR #87, grouped-workspace placement, the macOS process-identity and cancel-settle
-# fixes, the complex-coding task category, managed worktrees seeding the source's installed project .pi/npm and .pi/git, and the fork-only exit hold that pi/extensions/quota-resume.ts and monitor-hold.ts use, and a routing guideline that names
-# solutionSpace as a reason to omit thinking on a task: launch (branch weihung/v3-integration).
-# Once upstream releases what this setup needs, return to the npm release: set this to npm:pi-herdr-agents@<version>, drop the PINNED_GIT
-# entry and the FORK_BRANCHES entry in scripts/pi-pins.py, and move "npm:pi-herdr-agents" out of RETIRED_SOURCES.
-HERDR_AGENTS_SOURCE = "git:github.com/wayne930242/pi-herdr-agents@1a56edea0e103f4b2470f149bbed0eaf3a46eaa3"
-# Fork pin of Rahularya01/pi-antigravity: v0.14.0 merged with open PR #153, which carries pi's system prompt in the first
-# user turn; on consumer endpoints a prompt in systemInstruction draws a false 429 RESOURCE_EXHAUSTED on every model (#148,
-# #152) (branch weihung-integration). Once upstream releases the fix, return to npm: set this to npm:pi-antigravity@<version>,
-# drop the PINNED_GIT and FORK_BRANCHES entries, and move "npm:pi-antigravity" out of RETIRED_SOURCES.
-ANTIGRAVITY_SOURCE = "git:github.com/wayne930242/pi-antigravity@fe9c0b630e86c941c736b9cc43e88aa104848676"
+CLAUDE_RULES_SOURCE = "npm:pi-code@1.10.2"
 # Every other revision of a pinned git package, including an unpinned spec, is retired for the current pin.
 PINNED_GIT = {
     BRIDGE_SOURCE: ("git:github.com/wayne930242/pi-claude-bridge@",),
-    HERDR_AGENTS_SOURCE: ("git:github.com/wayne930242/pi-herdr-agents",),
-    ANTIGRAVITY_SOURCE: ("git:github.com/wayne930242/pi-antigravity",),
 }
 # Versioned specs keep every machine on the same release; `pi update` skips them, so bump them here.
 # Catppuccin Mocha with only official palette colors, matching Herdr, Ghostty, and SketchyBar; the filter loads Mocha alone.
 THEME_PACKAGE = {"source": "npm:@sherif-fanous/pi-catppuccin@0.3.0", "themes": ["themes/catppuccin-mocha.json"]}
 # Registry packages this setup installed before and now drops; install removes them from settings.
 # pi-curated-themes shipped a catppuccin-mocha with off-palette accents; pi-secret-drop is now part of pi-robot-hand;
-# the npm pi-antigravity and pi-herdr-agents releases are replaced by the fork pins above, and pi must never load both.
-# Straw Boss on pi moved from the straw-boss git repository to the pi-straw-boss npm package;
+# pi-straw-boss hosts subagents since 0.110.0 (the `subagent` tools on its Maestro engine) and stands down beside
+# pi-herdr-agents, so both its npm release and the wayne930242 fork pin are retired; the pi-antigravity fork pin
+# gave way to the npm release once upstream shipped its change, and the npm release is retired too: Google suspended the
+# account for using Antigravity through a third-party tool (its FAQ calls that a Terms of Service violation).
+# Straw Boss on pi moved from the straw-boss git repository to the pi-straw-boss npm package; pi-web-access left then and is pinned again below;
 # pi-herdr-doc-review gave way to pi-better-show, which registers the same show_doc and so must never load beside it;
 # pi-ask-user gave way to rpiv-ask-user-question, whose answer channel lets pi-straw-boss answer from the browser.
-RETIRED_SOURCES = ("npm:pi-antigravity", "npm:pi-herdr-doc-review", "npm:@victor-software-house/pi-curated-themes", "npm:pi-secret-drop", "npm:pi-herdr-agents",
+RETIRED_SOURCES = ("git:github.com/wayne930242/pi-antigravity", "npm:pi-antigravity", "npm:pi-herdr-doc-review", "npm:@victor-software-house/pi-curated-themes", "npm:pi-secret-drop", "npm:pi-herdr-agents",
+                   "git:github.com/wayne930242/pi-herdr-agents",
                    "git:github.com/wayne930242/straw-boss", "npm:pi-ask-user",
                    "git:github.com/wayne930242/pi-quotas",
                    # It kept a full gzip copy of the session on every checkpoint with no retention: 192 GB in a month.
@@ -47,6 +37,8 @@ RETIRED_SOURCES = ("npm:pi-antigravity", "npm:pi-herdr-doc-review", "npm:@victor
                    "npm:pi-lens",
                    # pi-straw-boss ships the roles (its roles/ pack, from 0.79.0); /plan and the plan skill left with it.
                    "npm:pi-herdr-roles",
+                   # pi-todo-ledger forks it with the same todo tool and a public ledger contract; pi must never load both.
+                   "npm:@juicesharp/rpiv-todo",
                    # The agent-desktop CLI (AGENT_DESKTOP) took over desktop app control; its tools no longer sit in every prompt.
                    "npm:@injaneity/pi-computer-use")
 # pi-code loads only claude-rules.ts, which reads each project's .claude/rules as Claude Code does;
@@ -54,52 +46,60 @@ RETIRED_SOURCES = ("npm:pi-antigravity", "npm:pi-herdr-doc-review", "npm:@victor
 CLAUDE_RULES_PACKAGE = {"source": CLAUDE_RULES_SOURCE, "extensions": ["extensions/claude-rules.ts"]}
 PACKAGES = [
     BRIDGE_SOURCE,
-    HERDR_AGENTS_SOURCE,
     "npm:pi-mcp-adapter@7.0.1",
-    "npm:pi-intercom@0.18.1",
-    "npm:@juicesharp/rpiv-ask-user-question@2.15.0",
-    "npm:@juicesharp/rpiv-todo@2.15.0",
+    "npm:pi-intercom@0.19.0",
+    "npm:@juicesharp/rpiv-ask-user-question@2.16.0",
+    # todo and /todos with a public ledger contract (todo/v1 entries, todo:changed, todo:guard) that Straw Boss and anchorloop read.
+    "npm:pi-todo-ledger@0.15.0",
     THEME_PACKAGE,
-    "npm:pi-open-tui@0.4.6",
+    "npm:pi-open-tui@0.4.10",
     QUOTAS_SOURCE,
     "npm:pi-jev-compaction@1.0.0",
     # prose_watch: an AI-tone check (Jev) on the prose files a writing task arms.
     "npm:pi-prose-watch@0.1.2",
-    "npm:cc-safety-net@2.7.14",
+    "npm:cc-safety-net@2.9.2",
     "npm:pi-codex-image-gen@0.3.2",
-    "npm:pi-robot-hand@0.8.0",
+    "npm:pi-robot-hand@0.9.0",
     "npm:pi-auto-tab-name@0.2.0",
     # show_doc: documents in the browser, answers back as messages; it replaced pi-herdr-doc-review (same tool name).
-    "npm:pi-better-show@0.7.2",
-    # web_search, fetch_content, and source_check: web research with provider fallback (kept in this fork; upstream retired it).
-    "npm:pi-web-access@0.48.0",
-    # Straw Boss coordination in Herdr: opt-in main agents per tab, an on-demand tower per workspace, scoped broadcast.
-    "npm:pi-straw-boss@0.80.10",
+    "npm:pi-better-show@0.10.4",
+    # Straw Boss coordination in Herdr: opt-in main agents per tab, an on-demand tower per workspace, scoped broadcast,
+    # and the subagent host (`subagent`, `subagent_cancel`, `subagent_resume`, `subagents_list`), which reads its model
+    # routing from ~/.pi/agent/herdr-agents/config.json.
+    "npm:pi-straw-boss@0.158.0",
     "npm:@pify/memory@0.14.1",
     "npm:pi-loop-monitor@0.2.8",
-    # /doctor: profiles main-thread stalls and asks long, strained mains to rotate through a handoff file.
-    "npm:pi-session-doctor@0.1.0",
-    "npm:@narumitw/pi-goal@0.55.3",
-    # Antigravity (agy) Google login: /login antigravity, plus the google_search and generate_image tools.
-    ANTIGRAVITY_SOURCE,
+    # /evals and evals_query: records how skills, tools and packages are used (derived features only, never transcript text),
+    # checks anchorloop process adherence, reports the impact of pin, routing and rule changes, and warns once at a main session start when a check clearly dropped after one.
+    "npm:pi-evals@0.13.1",
+    # team_work: start, hand off, pick up and close tracker tickets through ttt; a handoff posts only after the user confirms it.
+    "npm:pi-team-work@0.5.1",
+    "npm:@narumitw/pi-goal@0.55.12",
+    # Named provider OAuth accounts (several Codex logins, like cc switch for Claude); switching is manual, never automatic rotation.
+    "npm:@narumitw/pi-accounts@0.54.10",
+    # web_search and fetch_content: Exa first, then Brave, Tavily and others whose keys the environment holds; it took over from pi-antigravity's search.
+    "npm:pi-web-access@0.48.0",
+    # Directory layers: a trusted folder with .pi/layer.json gives its skills, prompts, context, path-scoped rules and MCP servers
+    # to every session inside it, also to its submodules and linked worktrees elsewhere; trusted roots live in ~/.pi/agent/pi-layers.json.
+    "npm:pi-layers@0.1.4",
     CLAUDE_RULES_PACKAGE,
 ]
 # The Herdr plugins in pi-straw-boss, each installed with `herdr plugin install` at its tag: plugin id, repository path, tag,
 # and the state key that records whether the user had it before install. They change less often than the pi package:
-# bump a tag when that folder changes. herdr-plugin is the sidebar's net view (prefix+alt+n); herdr-reaper closes the
+# scripts/pi-pins.py moves a tag to the newest release only when that folder differs there. herdr-plugin is the sidebar's net view (prefix+alt+n); herdr-reaper closes the
 # panes agents leave in worktree workspaces, removes their clean checkouts, and keeps pinned workspaces (prefix+P).
 HERDR_PLUGINS = (
     ("wayne930242.straw-boss", "wayne930242/pi-straw-boss/herdr-plugin", "v0.50.0", "straw_boss_plugin_preinstalled"),
-    ("wayne930242.straw-boss-reaper", "wayne930242/pi-straw-boss/herdr-reaper", "v0.58.3", "reaper_plugin_preinstalled"),
+    ("wayne930242.straw-boss-reaper", "wayne930242/pi-straw-boss/herdr-reaper", "v0.88.0", "reaper_plugin_preinstalled"),
 )
 # The Playwriter CLI drives the user's own Chrome through its extension; playwriter-relay.ts starts its relay.
-PLAYWRITER = "playwriter@0.12.0"
+PLAYWRITER = "playwriter@0.15.1"
 # The agent-desktop CLI controls desktop apps through the accessibility tree (AX, UIA, AT-SPI). Ref actions are headless
 # by default: no pointer move, no focus change. skills/agent-desktop points agents at the guides the binary carries.
-AGENT_DESKTOP = "agent-desktop@1.3.1"
+AGENT_DESKTOP = "agent-desktop@1.4.0"
 # team-toon-tack: the ttt CLI, the managing-linear-tasks skill and the /ttt-* prompts (resources.py). Pinned like every other
 # package, since an unattended computer runs it in the account that holds a person's Linear key.
-TEAM_TOON_TACK = "team-toon-tack@3.16.0"
+TEAM_TOON_TACK = "team-toon-tack@3.24.0"
 # The statechart skill (MIT, Lauren Tan's pstack in cursor/plugins) and the TLC jar it runs, both fetched at a fixed
 # revision or checksum (scripts/pi_root/resources.py). The skill's own runner would install Java and the jar through mise;
 # the installer fetches the jar itself and the installed wrapper points the runner at it, so mise is not needed.
@@ -117,8 +117,6 @@ UNATTENDED_DROPS = (
     "npm:cc-safety-net",
     "npm:pi-codex-image-gen",
     "npm:pi-robot-hand",
-    # a git pin is identified by its whole source, so the drop names the constant
-    ANTIGRAVITY_SOURCE,
     "npm:pi-open-tui",
     "npm:pi-better-show",
     "npm:pi-auto-tab-name",
@@ -130,4 +128,4 @@ UNATTENDED_DROPS = (
 # agent-desktop needs a desktop session, which the box's agents never drive.
 UNATTENDED_DROPPED_SKILLS = ("agent-desktop", "going-to-sleep", "recording-with-obs", "statechart")
 # anchorloop, the workflow skills and extensions; PI_ANCHORLOOP_ROOT swaps in a checkout for testing.
-ANCHORLOOP_PACKAGE = "npm:pi-anchorloop@2.16.8"
+ANCHORLOOP_PACKAGE = "npm:pi-anchorloop@3.13.0"

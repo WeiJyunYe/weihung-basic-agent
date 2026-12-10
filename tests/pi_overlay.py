@@ -1,7 +1,9 @@
 """An overlay checkout layered over this one: its skills, instruction additions, and the stale links of an earlier layout."""
 
 import json
+import os
 import shutil
+from unittest import mock
 import sys
 import tempfile
 import unittest
@@ -23,6 +25,112 @@ def make_overlay(base: Path, skills: tuple[str, ...] = ("extra-skill",)) -> Path
 
 
 class OverlayTests(unittest.TestCase):
+    def test_mcp_overlay_lifecycle(self):
+        from pi_root import configs
+        from pi_root.context import Context
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            overlay = make_overlay(base)
+            ctx = Context(base / 'home', {})
+            path = configs.mcp_config_path(ctx.agent_dir)
+            configs.apply_mcp(ctx)
+            initial = json.loads(path.read_text())
+            initial['mcpServers']['mine'] = {'command': 'before'}
+            path.write_text(json.dumps(initial))
+            src = overlay / 'pi/mcp.json'
+            wanted = {'mine': {'command': 'after'}, 'extra': {'command': 'extra'}}
+            src.write_text(json.dumps({'mcpServers': wanted}))
+            with mock.patch.dict(os.environ, WEIHUNG_OVERLAY=str(overlay)):
+                with self.assertRaisesRegex(ValueError, '--force'):
+                    configs.apply_overlay_servers(ctx)
+                ctx.force = True
+                configs.apply_overlay_servers(ctx)
+                merged = json.loads(path.read_text())
+                self.assertEqual(merged['mcpServers'], initial['mcpServers'] | wanted)
+                merged['mcpServers']['extra'] = {'command': 'edited'}
+                path.write_text(json.dumps(merged))
+                ctx.force = False
+                with self.assertRaisesRegex(ValueError, 'extra'):
+                    configs.apply_overlay_servers(ctx)
+                ctx.force = True
+                src.write_text(json.dumps({'mcpServers': {'extra': wanted['extra']}}))
+                configs.apply_overlay_servers(ctx)
+                self.assertEqual(json.loads(path.read_text())['mcpServers'], initial['mcpServers'] | {'extra': wanted['extra']})
+                configs.restore_overlay_servers(ctx)
+                self.assertEqual(json.loads(path.read_text()), initial)
+                src.write_text(json.dumps({'mcpServers': {configs.CODEBASE_MEMORY: {}}}))
+                with self.assertRaisesRegex(ValueError, 'managed by basic'):
+                    configs.apply_overlay_servers(ctx)
+
+    def test_uv_overlay_lifecycle(self):
+        from pi_root import overlay_tools
+        from pi_root.context import Context
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            overlay = make_overlay(base)
+            ctx = Context(base / 'home', {})
+            ctx.home.mkdir()
+            src = overlay / 'overlay.json'
+            uv = base / 'uv'
+            uv.write_text('#!/bin/sh\necho "$*" >> "$HOME/log"\nif [ "$2" = list ]; then /bin/cat "$HOME/list"; fi\n')
+            uv.chmod(0o755)
+            listing = ctx.home / 'list'
+            listing.write_text('prior v1\n- prior\n')
+            with mock.patch.dict(os.environ, PATH=str(base), WEIHUNG_OVERLAY=str(overlay)):
+                for bad in ('x>=1', 'x==1.*', 'x==banana', 'x==1 --foo'):
+                    src.write_text(json.dumps({'uvTools': [bad]}))
+                    with self.assertRaisesRegex(ValueError, 'exact'):
+                        overlay_tools.apply(ctx)
+                src.write_text(json.dumps({'uvTools': ['prior==1', 'mine==1', 'extra==1']}))
+                ctx.skip_external = True
+                overlay_tools.apply(ctx)
+                self.assertFalse((ctx.home / 'log').exists())
+                ctx.skip_external = False
+                with mock.patch.dict(os.environ, PATH=''):
+                    with self.assertRaisesRegex(ValueError, 'uv is not on PATH'):
+                        overlay_tools.apply(ctx)
+                overlay_tools.apply(ctx)
+                listing.write_text('prior v1\nmine v1\nextra v1\n')
+                src.write_text(json.dumps({'uvTools': ['mine==2']}))
+                overlay_tools.apply(ctx)
+                listing.write_text('prior v1\nmine v2\n')
+                overlay_tools.restore(ctx)
+                self.assertEqual((ctx.home / 'log').read_text().splitlines(), [
+                    'tool list', 'tool install mine==1', 'tool install extra==1', 'tool list',
+                    'tool install --force mine==2', 'tool uninstall extra', 'tool list', 'tool uninstall mine'])
+
+    def test_flow_links_from_both_checkouts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home = base / "home"
+            basic = shutil.copytree(ROOT, base / "basic", symlinks=True,
+                                    ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+            overlay = make_overlay(base)
+            shared = basic / "pi/flows/shared.yaml"
+            extra = overlay / "pi/flows/extra.yaml"
+            for source in (shared, extra):
+                source.parent.mkdir(exist_ok=True)
+                source.write_text("steps: []\n")
+            links = home / ".pi/agent/flows"
+            # Absolute script paths select the disposable checkout in run_script.
+            install = str(basic / "scripts/install.sh")
+            env = {"WEIHUNG_OVERLAY": ""}
+            duplicate = extra.with_name(shared.name)
+            duplicate.touch()
+            result = run_script(install, home, "--skip-external", "--overlay", str(overlay), env=env, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(str(duplicate), result.stderr)
+            self.assertIn(str(shared), result.stderr)
+            duplicate.unlink()
+            run_script(install, home, "--skip-external", "--overlay", str(overlay), env=env)
+            for source in (shared, extra):
+                self.assertEqual((links / source.name).readlink(), source)
+            run_script(install, home, "--skip-external", "--no-overlay", env=env)
+            self.assertFalse((links / extra.name).is_symlink())
+            self.assertEqual((links / shared.name).readlink(), shared)
+            run_script(str(basic / "scripts/uninstall.sh"), home, "--skip-external", env=env)
+            self.assertFalse((links / shared.name).is_symlink())
+
     def test_overlay_skills_and_instructions_install_and_uninstall(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
@@ -74,6 +182,32 @@ class OverlayTests(unittest.TestCase):
             run_script("install.sh", home, "--skip-external", "--overlay", str(overlay), env=env)
             run_script("uninstall.sh", home, "--skip-external", "--overlay", str(overlay), env=env)
             self.assertEqual(json.loads(models.read_text())["providers"], {"ollama": user})
+
+    def test_overlay_claude_settings_merge_into_claude_settings_json_and_restore(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            home = base / "home"
+            overlay = make_overlay(base)
+            (overlay / "claude").mkdir()
+            source = overlay / "claude/settings.json"
+            source.write_text(json.dumps({"language": "繁體中文", "env": {"REMIND": "中文提醒"}}))
+            settings = home / ".claude/settings.json"
+            settings.parent.mkdir(parents=True)
+            settings.write_text(json.dumps({"language": "English", "env": {"MINE": "1"}, "model": "opus"}))
+            env = {"WEIHUNG_OVERLAY": ""}
+            # A value the user set by hand stops the install until it moves into the overlay or --force is given.
+            with self.assertRaises(Exception):
+                run_script("install.sh", home, "--skip-external", "--overlay", str(overlay), env=env)
+            run_script("install.sh", home, "--skip-external", "--force", "--overlay", str(overlay), env=env)
+            merged = {"language": "繁體中文", "env": {"MINE": "1", "REMIND": "中文提醒"}, "model": "opus"}
+            self.assertEqual(json.loads(settings.read_text()), merged)
+            run_script("install.sh", home, "--skip-external", "--overlay", str(overlay), env=env)
+            # Dropping an entry from the overlay puts back what it replaced.
+            source.write_text(json.dumps({"env": {"REMIND": "中文提醒"}}))
+            run_script("install.sh", home, "--skip-external", "--overlay", str(overlay), env=env)
+            self.assertEqual(json.loads(settings.read_text())["language"], "English")
+            run_script("uninstall.sh", home, "--skip-external", "--overlay", str(overlay), env=env)
+            self.assertEqual(json.loads(settings.read_text()), {"language": "English", "env": {"MINE": "1"}, "model": "opus"})
 
     def test_overlay_trusted_dirs_merge_into_trust_json_and_restore(self):
         with tempfile.TemporaryDirectory() as directory:

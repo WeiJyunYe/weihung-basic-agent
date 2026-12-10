@@ -14,6 +14,7 @@ OVERLAY_ROOT=""
 SAVED_OVERLAY=""
 NO_OVERLAY=0
 PROFILE=""
+MODELS_ARGS=()
 TARGET_HOME="${HOME}"
 FORCE=0
 SKIP_EXTERNAL=0
@@ -22,8 +23,10 @@ BACKUP_ROOT=""
 usage() {
   cat <<'EOF'
 Usage: bash scripts/install.sh [--home PATH] [--force] [--skip-external] [--overlay PATH | --no-overlay] [--profile default|unattended]
+                               [--models-file PATH | --no-models-file]
 
 Installs this repository's pi setup:
+  - ~/.pi/agent/flows/*.yaml   links to pi/flows/ from this checkout and its overlay
   - ~/.agents/skills/*/        links to skills/ (and the overlay's skills/)
   - ~/.pi/agent/rules          link to rules/
   - removes the retired ~/.pi/agent/agents link to agents/ (pi-straw-boss ships the roles)
@@ -33,7 +36,9 @@ Installs this repository's pi setup:
   - everything scripts/pi-target.py install manages: pi itself, its Herdr
     integration, pi packages, anchorloop, this repository's pi package, the
     generated ~/.pi/agent/AGENTS.md, model routing, UI settings,
-    the overlay's optional plugins (when their checkouts exist), and team-toon-tack
+    the overlay's optional plugins (when their checkouts exist), team-toon-tack,
+    and, when agy is on PATH, Antigravity CLI's cc-safety-net plugin and its
+    ~/.gemini/config AGENTS.md, skills.json and mcp_config.json
 
 Pass --skip-external to install configuration only, without npm, pi, Herdr,
 or network installers.
@@ -43,6 +48,10 @@ beside ours, its pi/AGENTS.append.md is appended to the generated AGENTS.md, and
 its overlay.json may declare optional plugins. The WEIHUNG_OVERLAY variable
 does the same. The install records the overlay, so a later install or uninstall
 without --overlay keeps it; --no-overlay installs without it.
+
+--models-file PATH replaces the profile's shared subagent model routing
+with a host JSON file. Later installs re-read the recorded file;
+--no-models-file clears the override and restores the profile's shared routing.
 
 Defaults to failing on conflicts. Pass --force to back up conflicting targets
 before replacing them.
@@ -216,6 +225,15 @@ while [[ $# -gt 0 ]]; do
       PROFILE="$2"
       shift 2
       ;;
+    --models-file)
+      [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || fail "--models-file requires a path"
+      MODELS_ARGS+=("--models-file=$2")
+      shift 2
+      ;;
+    --no-models-file)
+      MODELS_ARGS+=(--no-models-file)
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -244,8 +262,8 @@ if [[ -n "$OVERLAY_ROOT" ]]; then
   export WEIHUNG_OVERLAY="$OVERLAY_ROOT"
 fi
 
-# State and links from the repository's former name move first; the steps below use the new name.
-"$PYTHON" "$REPO_ROOT/scripts/pi-target.py" migrate --home "$TARGET_HOME"
+# Check file and checkout overrides before changing any links or installing external tools.
+"$PYTHON" "$REPO_ROOT/scripts/pi-target.py" install-preflight --home "$TARGET_HOME" ${MODELS_ARGS[@]+"${MODELS_ARGS[@]}"}
 
 mkdir -p "$TARGET_HOME/.agents/skills"
 
@@ -268,6 +286,27 @@ for skills_root in "${skill_roots[@]}"; do
     root_skills+=("$skill_name")
     skill_sources+=("$skill_dir")
   done < <(find "$skills_root" -maxdepth 1 -mindepth 1 \( -type d -o -type l \) | sort)
+done
+
+flow_roots=("$REPO_ROOT/pi/flows")
+if [[ -n "$OVERLAY_ROOT" ]]; then flow_roots+=("$OVERLAY_ROOT/pi/flows"); fi
+flow_names=()
+flow_sources=()
+for flow_root in "${flow_roots[@]}"; do
+  for source in "$flow_root"/*.yaml; do
+    [[ -f "$source" ]] || continue
+    name="${source##*/}"
+    if is_in_list "$name" ${flow_names[@]+"${flow_names[@]}"}; then
+      fail "duplicate flow: $REPO_ROOT/pi/flows/$name and $source"
+    fi
+    flow_names+=("$name")
+    flow_sources+=("$source")
+  done
+done
+flow_dest="$TARGET_HOME/.pi/agent/flows"
+prune_managed_entries "$flow_dest" ${flow_names[@]+"${flow_names[@]}"}
+for source in ${flow_sources[@]+"${flow_sources[@]}"}; do
+  install_link "$source" "$flow_dest/${source##*/}"
 done
 
 prune_managed_entries "$TARGET_HOME/.agents/skills" "${root_skills[@]}"
@@ -293,6 +332,6 @@ if [[ "$NO_OVERLAY" -eq 1 ]]; then pi_args+=(--no-overlay); fi
 if [[ "$SKIP_EXTERNAL" -eq 1 ]]; then pi_args+=(--skip-external); fi
 if [[ "$FORCE" -eq 1 ]]; then pi_args+=(--force); fi
 if [[ -n "$PROFILE" ]]; then pi_args+=(--profile "$PROFILE"); fi
-"$PYTHON" "$REPO_ROOT/scripts/pi-target.py" "${pi_args[@]}"
+"$PYTHON" "$REPO_ROOT/scripts/pi-target.py" "${pi_args[@]}" ${MODELS_ARGS[@]+"${MODELS_ARGS[@]}"}
 
 log "Install complete."

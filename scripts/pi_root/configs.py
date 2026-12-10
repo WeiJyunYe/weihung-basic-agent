@@ -1,11 +1,13 @@
-"""The small managed settings: UI, terminal, panes, herdr-agents models, built-in MCP, mcp-adapter, open-tui, claude-bridge, computer use, compaction."""
+"""The small managed settings: UI, terminal, panes, subagent models (herdr-agents/config.json), built-in MCP, mcp-adapter, open-tui, claude-bridge, computer use, compaction."""
 
 import hashlib
+import json
 import os
+import re
 from copy import deepcopy
 from pathlib import Path
 
-from .context import Context, State
+from .context import Context, ModelsOverride, State
 from .jsonfile import read_json, write_json
 from .managed import record_keys, remember_keys, restore_keys, restore_nested, restore_value
 from . import unattended
@@ -16,7 +18,9 @@ from .paths import CLAUDE_BRIDGE_CONFIG, COMPUTER_USE_CONFIG, HERDR_MODELS, HERD
 OPUS_1M = "claude-bridge/claude-opus-5-5"
 SONNET_1M = "claude-bridge/claude-sonnet-5-5"
 COMPACTION_OVERRIDES = {OPUS_1M: {"reserveTokens": 500_000}, SONNET_1M: {"reserveTokens": 500_000}}
-UI_SETTINGS = {"theme": "catppuccin-mocha", "editorPaddingX": 1, "collapseChangelog": True, "enableInstallTelemetry": False}
+UI_SETTINGS = {"theme": "catppuccin-mocha", "editorPaddingX": 1, "collapseChangelog": True}
+# pi 1.7.0 removed install telemetry and its setting; apply_ui gives back the `false` an earlier install wrote.
+RETIRED_UI_SETTINGS = ("enableInstallTelemetry",)
 # install.sh puts codebase-memory-mcp in ~/.local/bin; registering it here replaces any copy imported from another
 # agent's config, so its tools stay behind the `mcp` gateway instead of joining every prompt.
 CODEBASE_MEMORY = "codebase-memory-mcp"
@@ -27,7 +31,7 @@ MCP_SETTINGS = {"namespaceProxyTools": False}
 RESEARCH_HUB = "research-hub"
 # pi-mcp-adapter owns /mcp; pi's built-in MCP support would otherwise warn on every start that it stepped aside.
 BUILTIN_MCP_OFF = "-builtin:mcp"
-# pi-herdr-agents falls back to its config.json.example only while config.json is missing; once this install creates the
+# pi-straw-boss's subagent host falls back to its config.json.example only while config.json is missing; once this install creates the
 # file, `status` is required, so a fresh machine gets the example's value (the other example sections have defaults).
 HERDR_STATUS = {"enabled": True}
 # pi-open-tui footer segments kept off to keep the footer to what gets read; `/open-tui` still owns every other setting.
@@ -48,6 +52,7 @@ def apply_ui(ctx: Context) -> None:
     state = ctx.state
     settings = read_json(ctx.settings_path)
     config = read_json(ctx.herdr_config_path)
+    restore_keys(state, "ui_settings", settings, RETIRED_UI_SETTINGS)
     remember_keys(state, "ui_settings", settings, UI_SETTINGS)
     state.setdefault("previous_terminal", deepcopy(settings.get("terminal")))
     state.setdefault("previous_panes", deepcopy(config.get("panes")))
@@ -60,7 +65,9 @@ def apply_ui(ctx: Context) -> None:
     if "status" not in config:
         config["status"] = deepcopy(HERDR_STATUS)
         state["added_herdr_status"] = True
-    # Split placement opens each worker beside its caller's pane, in the caller's own tab.
+    # Split placement opens each worker beside its caller's pane, in the caller's own tab. The host's split guard opens it in
+    # an Agents tab instead once a right split would leave the caller under `panes.minSplitCols` (default 80): on 2026-11-24
+    # ten splits left a main ~3 columns wide, where pi-tui's editor recursed forever on a wide character and pi crashed.
     config["panes"] = {**config.get("panes", {}), "mode": "split", "direction": "right"}
     write_json(ctx.settings_path, settings)
     write_json(ctx.herdr_config_path, config)
@@ -103,27 +110,79 @@ def retire_model_profile(ctx: Context) -> None:
         state.pop(key, None)
 
 
-def models_source(ctx: Context):
+def models_source(ctx: Context) -> Path:
     return HERDR_MODELS_UNATTENDED if unattended.is_unattended(ctx.profile) else HERDR_MODELS
 
 
+def load_models_override(state: State, path: Path | None, clear: bool) -> ModelsOverride | None:
+    """Read and validate the host's chosen file before any install step writes to the home."""
+    if clear:
+        return None
+    if path is None:
+        if not (saved := state.get("herdr_models_file")):
+            return None
+        path = Path(saved)
+    path = path.expanduser().absolute()
+    if not path.is_file():
+        raise ValueError(f"models file {path} does not exist or is not a regular file; "
+                         "pass --models-file PATH to replace it or --no-models-file to clear it")
+    try:
+        models = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise ValueError(f"models file {path} is not valid JSON: {error}") from error
+    except OSError as error:
+        raise ValueError(f"cannot read models file {path}: {error}") from error
+
+    def require_model_id(value: object, key: str) -> None:
+        # A model ID can contain slashes (for example an OpenRouter model) or a colon suffix.
+        if not isinstance(value, str) or not re.fullmatch(r"[\w.-]+(?:/[^/,\s*?\[\]]+)+", value):
+            raise ValueError(f"models file {path}: {key} must be an exact provider/model ID (no comma lists)")
+
+    if not isinstance(models, dict) or models.keys() != {"default", "agents", "tasks"}:
+        raise ValueError(f"models file {path} must be a JSON object with exactly these keys: default, agents, tasks")
+    require_model_id(models["default"], "default")
+    for key in ("agents", "tasks"):
+        if not isinstance(models[key], dict):
+            raise ValueError(f"models file {path}: {key} must be an object")
+    # The shared models tests require the default and unattended files to list the same roles and tasks.
+    shared = read_json(HERDR_MODELS_UNATTENDED)
+    for role, model in models["agents"].items():
+        if role not in shared["agents"]:
+            raise ValueError(f"models file {path}: agents.{role} is not a supported role")
+        require_model_id(model, f"agents.{role}")
+    for task, candidates in models["tasks"].items():
+        if task not in shared["tasks"]:
+            raise ValueError(f"models file {path}: tasks.{task} is not a supported task category")
+        if not isinstance(candidates, list) or not candidates:
+            raise ValueError(f"models file {path}: tasks.{task} must be a nonempty array")
+        for index, model in enumerate(candidates):
+            require_model_id(model, f"tasks.{task}[{index}]")
+        if len(set(candidates)) != len(candidates):
+            raise ValueError(f"models file {path}: tasks.{task} contains duplicate model IDs")
+    return ModelsOverride(path, models)
+
+
 def apply_herdr_models(ctx: Context) -> None:
-    """Write pi/herdr-agents-models.json (pi/herdr-agents-models.unattended.json for the unattended install profile) as the
-    pi-herdr-agents `models`; a hand edit since the last install stops the run."""
+    """Write the host override or profile's shared models; a hand edit since the last install stops the run."""
     retire_model_profile(ctx)
     state = ctx.state
     config = read_json(ctx.herdr_config_path)
-    source = models_source(ctx)
-    desired = read_json(source)
+    override = ctx.models_override
+    source = override.path if override else models_source(ctx)
+    desired = override.models if override else read_json(source)
     current = config.get("models")
     edited = current not in (None, desired, state.get("installed_herdr_models"))
     if edited and not ctx.force:
         raise ValueError(f"{ctx.herdr_config_path} `models` differs from {source}; move the change into the "
-                         "repository file, or rerun with --force to replace it")
+                         "source file, or rerun with --force to replace it")
     state.setdefault("previous_herdr_models", deepcopy(current))
     config["models"] = desired
     write_json(ctx.herdr_config_path, config)
     state["installed_herdr_models"] = deepcopy(desired)
+    if override:
+        state["herdr_models_file"] = str(override.path)
+    else:
+        state.pop("herdr_models_file", None)
 
 
 def restore_herdr_models(ctx: Context) -> None:
@@ -182,6 +241,46 @@ def restore_overlay_models(ctx: Context) -> None:
     write_or_remove(path, config)
 
 
+def overlay_servers() -> dict:
+    root = overlay_root()
+    servers = read_json(root / "pi/mcp.json").get("mcpServers", {}) if root else {}
+    if not isinstance(servers, dict) or not all(isinstance(entry, dict) for entry in servers.values()):
+        raise ValueError("overlay pi/mcp.json: mcpServers must map server names to objects")
+    if CODEBASE_MEMORY in servers:
+        raise ValueError(f"overlay pi/mcp.json: {CODEBASE_MEMORY} is managed by basic")
+    return servers
+
+
+def merge_overlay_servers(ctx: Context, desired: dict) -> None:
+    path = mcp_config_path(ctx.agent_dir)
+    config = read_json(path)
+    servers = config.get("mcpServers", {})
+    previous = ctx.state.setdefault("previous_overlay_servers", {})
+    installed = ctx.state.get("installed_overlay_servers", {})
+    for name, entry in desired.items():
+        current = servers.get(name)
+        if current not in (None, entry, installed.get(name)) and not ctx.force:
+            raise ValueError(f"{path} server `{name}` differs from overlay pi/mcp.json; rerun with --force to replace it")
+        previous.setdefault(name, current)
+        servers[name] = entry
+    for name in installed.keys() - desired.keys():
+        restore_value(servers, name, installed[name], previous.pop(name, None))
+    if servers:
+        config["mcpServers"] = servers
+    else:
+        config.pop("mcpServers", None)
+    write_or_remove(path, config)
+    ctx.state["installed_overlay_servers"] = desired
+
+
+def apply_overlay_servers(ctx: Context) -> None:
+    merge_overlay_servers(ctx, overlay_servers())
+
+
+def restore_overlay_servers(ctx: Context) -> None:
+    merge_overlay_servers(ctx, {})
+
+
 def overlay_trusted_dirs(home: Path) -> list[str]:
     """The directories the overlay's pi/trust.json lists, `~` expanded and canonical like pi's own trust keys."""
     root = overlay_root()
@@ -216,6 +315,83 @@ def restore_overlay_trust(ctx: Context) -> None:
     for key in state.get("installed_trusted_dirs", []):
         restore_value(trust, key, True, previous.get(key))
     write_or_remove(path, trust)
+
+
+def overlay_claude_settings() -> dict[str, object]:
+    """The overlay's claude/settings.json as managed entries: a top-level key, or `key.sub` for each entry of an object
+    such as `env`, so the user's own entries beside them stay theirs."""
+    root = overlay_root()
+    entries: dict[str, object] = {}
+    for key, value in (read_json(root / "claude/settings.json") if root else {}).items():
+        if isinstance(value, dict):
+            entries.update({f"{key}.{sub}": item for sub, item in value.items()})
+        else:
+            entries[key] = value
+    return entries
+
+
+def _claude_slot(settings: dict, entry: str, create: bool) -> tuple[dict | None, str]:
+    """The object holding a managed entry and its key there; None when its parent object is missing."""
+    if "." not in entry:
+        return settings, entry
+    parent, key = entry.split(".", 1)
+    if create:
+        settings.setdefault(parent, {})
+    container = settings.get(parent)
+    return (container if isinstance(container, dict) else None), key
+
+
+def _drop_empty_parent(settings: dict, entry: str) -> None:
+    parent = entry.split(".", 1)[0]
+    if "." in entry and settings.get(parent) == {}:
+        settings.pop(parent)
+
+
+def apply_overlay_claude_settings(ctx: Context) -> None:
+    """Merge the overlay's Claude Code settings into ~/.claude/settings.json; an entry edited by hand stops the run."""
+    state = ctx.state
+    path = ctx.home / ".claude/settings.json"
+    desired = overlay_claude_settings()
+    installed = state.get("installed_claude_settings", {})
+    if not desired and not installed:
+        return
+    settings = read_json(path)
+    previous = state.setdefault("previous_claude_settings", {})
+    for entry, value in desired.items():
+        container, key = _claude_slot(settings, entry, create=True)
+        if container is None:
+            raise ValueError(f"{path} `{entry.split('.', 1)[0]}` is not an object")
+        current = container.get(key)
+        if current not in (None, value, installed.get(entry)) and not ctx.force:
+            raise ValueError(f"{path} `{entry}` differs from the overlay's claude/settings.json; move the change into "
+                             "the overlay, or rerun with --force to replace it")
+        if entry not in installed:
+            previous.setdefault(entry, deepcopy(current))
+        container[key] = deepcopy(value)
+    # An entry the overlay dropped goes back to what it replaced, while it still holds what install wrote.
+    for entry in set(installed) - set(desired):
+        container, key = _claude_slot(settings, entry, create=False)
+        if container is not None:
+            restore_value(container, key, installed[entry], previous.pop(entry, None))
+            _drop_empty_parent(settings, entry)
+    write_or_remove(path, settings)
+    state["installed_claude_settings"] = deepcopy(desired)
+
+
+def restore_overlay_claude_settings(ctx: Context) -> None:
+    state = ctx.state
+    installed = state.get("installed_claude_settings", {})
+    if not installed:
+        return
+    path = ctx.home / ".claude/settings.json"
+    settings = read_json(path)
+    previous = state.get("previous_claude_settings", {})
+    for entry, value in installed.items():
+        container, key = _claude_slot(settings, entry, create=False)
+        if container is not None:
+            restore_value(container, key, value, previous.get(entry))
+            _drop_empty_parent(settings, entry)
+    write_or_remove(path, settings)
 
 
 def disable_builtin_mcp(settings: dict, state: State) -> None:

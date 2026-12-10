@@ -13,8 +13,11 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from pi_root import configs, jsonfile, steps
-from support.pi import FAKE_NPM, PI_TARGET, ROOT, run_script
+from support.pi import FAKE_NPM, PI_TARGET, ROOT, path_without_agy, run_script
 from support.statechart import make_pin
+
+# The steps run as on a machine without Antigravity CLI; tests/pi_agy.py covers it.
+os.environ["PATH"] = path_without_agy()
 
 
 class StepTests(unittest.TestCase):
@@ -41,7 +44,7 @@ class StepTests(unittest.TestCase):
             for rule in (ROOT / "rules").glob("*.md"):
                 text = rule.read_text()
                 if text.startswith("---"):
-                    # Stream rules are enforced by anchorloop's TTSR extension, not read from the index.
+                    # Basic's TTSR extension enforces stream rules directly from their files.
                     self.assertIn("\ncondition:", text.split("\n---", 1)[0], rule.name)
                     continue
                 self.assertIn(f"`{rule.name}`", instructions)

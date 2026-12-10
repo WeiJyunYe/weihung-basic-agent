@@ -1,7 +1,10 @@
 """Paths, the installer scripts, and a fake npm install for the installer tests."""
 
+import atexit
 import os
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,6 +25,26 @@ def fake_npm_install(args: list[str]) -> None:
     cli.parent.mkdir(parents=True, exist_ok=True)
     cli.write_text("#!/bin/sh\n")
     cli.chmod(0o755)
+
+
+def path_without_agy() -> str:
+    """PATH as on a machine without Antigravity CLI: a folder holding `agy` gives way to one linking everything else in it,
+    so the tools beside agy stay reachable (tests/support/no-agy.sh does the same for the shell tests)."""
+    root: Path | None = None
+    directories = []
+    for directory in os.environ["PATH"].split(os.pathsep):
+        if os.access(os.path.join(directory, "agy"), os.X_OK):
+            if root is None:
+                root = Path(tempfile.mkdtemp(prefix="no-agy-"))
+                atexit.register(shutil.rmtree, root, True)
+            shadow = root / str(len(directories))
+            shadow.mkdir()
+            for entry in Path(directory).iterdir():
+                if entry.name != "agy":
+                    (shadow / entry.name).symlink_to(entry)
+            directory = str(shadow)
+        directories.append(directory)
+    return os.pathsep.join(directories)
 
 
 def run_script(script: str, home: Path, *args: str, env: dict | None = None, check: bool = True) -> subprocess.CompletedProcess:

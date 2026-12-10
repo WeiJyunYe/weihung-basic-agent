@@ -11,7 +11,6 @@ from .context import Context, State
 from .jsonfile import read_json, write_json
 from .paths import (
     ANCHORLOOP_ROOT_VARIABLE,
-    HERDR_AGENTS_ROOT_VARIABLE,
     LOCAL_PACKAGE,
     optional_plugins,
     overlay_root,
@@ -19,7 +18,6 @@ from .paths import (
 from .pins import (
     AGENT_DESKTOP,
     ANCHORLOOP_PACKAGE,
-    HERDR_AGENTS_SOURCE,
     HERDR_PLUGINS,
     PACKAGES,
     PINNED_GIT,
@@ -62,6 +60,9 @@ def obsolete_pin(value: Package) -> bool:
             or source.startswith(RETIRED_SOURCES))
 
 
+KEEP_CHECKOUT = ("git:github.com/wayne930242/pi-herdr-agents",)
+
+
 def remove_retired_installs(agent_dir: Path, home: Path) -> None:
     """Take retired packages out of pi's npm and git roots: retiring one drops it from settings, after which `pi remove` no longer finds it."""
     npm_root = agent_dir / "npm"
@@ -72,7 +73,12 @@ def remove_retired_installs(agent_dir: Path, home: Path) -> None:
             name = spec[:spec.find("@", 1)] if spec.find("@", 1) > 0 else spec
             if name in installed:
                 # pi uninstalls with --legacy-peer-deps too; without it a stale peer range elsewhere fails the uninstall.
-                external.run(["npm", "uninstall", name, "--prefix", str(npm_root), "--legacy-peer-deps"], home)
+                # Rebuilding the tree refetches its git dependency, which npm 12 refuses without the opt-in (see external.run).
+                external.run(["npm", "uninstall", name, "--prefix", str(npm_root), "--legacy-peer-deps", "--allow-git=all"], home)
+        elif source in KEEP_CHECKOUT:
+            # Running sessions that loaded it before the switch launch their children from this checkout; it leaves settings now
+            # and the disk once every session has reloaded onto pi-straw-boss's host.
+            continue
         elif (checkout := agent_dir / "git" / source.removeprefix("git:").split("@")[0]).is_dir():
             shutil.rmtree(checkout)
 
@@ -97,27 +103,10 @@ def plugin_source(name: str, variable: str, default: Path) -> str | None:
     return None
 
 
-def herdr_agents_root() -> str | None:
-    """The checkout named by PI_HERDR_AGENTS_ROOT, or None when the variable is unset; a wrong value fails the install."""
-    value = os.environ.get(HERDR_AGENTS_ROOT_VARIABLE)
-    if not value:
-        return None
-    root = Path(value).expanduser().resolve()
-    manifest = root / "package.json"
-    if not manifest.is_file():
-        raise ValueError(f"{HERDR_AGENTS_ROOT_VARIABLE}={value} has no package.json at {manifest}; "
-                         f"point it at a pi-herdr-agents checkout or unset it to use {HERDR_AGENTS_SOURCE}")
-    name = read_json(manifest).get("name")
-    if name != "pi-herdr-agents":
-        raise ValueError(f"{HERDR_AGENTS_ROOT_VARIABLE}={value} is the package {name!r}, not pi-herdr-agents")
-    return str(root)
-
-
 def owned_packages(state: State) -> list[Package]:
-    """PACKAGES minus the recorded profile's drops, with the pinned pi-herdr-agents release swapped for the override checkout the install recorded."""
+    """PACKAGES minus the recorded profile's drops."""
     dropped = unattended.dropped_ids(state.get("profile"))
-    return [state["herdr_agents"] if package == HERDR_AGENTS_SOURCE and state.get("herdr_agents") else package
-            for package in PACKAGES if package_id(package, Path()) not in dropped]
+    return [package for package in PACKAGES if package_id(package, Path()) not in dropped]
 
 
 def profile_dropped(state: State) -> list[Package]:
@@ -134,26 +123,28 @@ def local_packages(state: State) -> list[Package]:
     return [state.get("anchorloop", ANCHORLOOP_PACKAGE), LOCAL_PACKAGE, *(state[key] for key in plugin_keys(state) if state.get(key))]
 
 
+def without_upstream_ttsr(package: Package) -> Package:
+    """Load TTSR only from basic, including when anchorloop still ships its own copy."""
+    entry = package if isinstance(package, dict) else {"source": package}
+    extensions = entry.get("extensions")
+    exclusion = "-pi/ttsr.ts"
+    if extensions == [] or (extensions and exclusion in extensions):
+        return entry
+    return {**entry, "extensions": [*(extensions or []), exclusion]}
+
+
 def plan(ctx: Context) -> None:
     """Record which package sources this run uses and what settings held before the first install."""
     state = ctx.state
-    herdr_root = ctx.herdr_root
-    # A source that changed form (checkout to npm or back, or the git install aaaav had before 1.0, or pi-aaaav before its rename) leaves settings like a displaced pi-herdr-agents root;
-    # so does a straw-boss checkout from before Straw Boss moved to the pi-straw-boss npm package.
+    # A source that changed form (checkout to npm or back, or the git install aaaav had before 1.0, or pi-aaaav before its rename) leaves settings;
+    # so does a straw-boss checkout from before Straw Boss moved to the pi-straw-boss npm package, and a local pi-herdr-agents
+    # checkout an earlier install took from PI_HERDR_AGENTS_ROOT before pi-straw-boss became the subagent host.
+    # Old checkouts stay recorded until a run completes, so a run that fails midway still removes them on the next one.
     sources = {"anchorloop": anchorloop_source()}
     state["latest_displaced"] = [old for old in dict.fromkeys([*state.get("latest_displaced", []), state.pop("straw_boss", None), state.pop("aaaav", None),
+                                 *state.pop("herdr_agents_displaced", []), state.pop("herdr_agents", None),
                                  *(state.get(key) for key in sources)]) if old and old not in sources.values()]
     state.update(sources)
-    # pi identifies an npm package by name but a local one by path, so whichever form the other mode used must leave settings.
-    # Old checkouts stay recorded until a run completes, so a run that fails midway still removes them on the next one.
-    state["herdr_agents_displaced"] = [root for root in dict.fromkeys([*state.get("herdr_agents_displaced", []), state.get("herdr_agents")])
-                                       if root and root != herdr_root]
-    if herdr_root:
-        state["herdr_agents"] = herdr_root
-        print(f"{HERDR_AGENTS_ROOT_VARIABLE}: using {herdr_root} instead of {HERDR_AGENTS_SOURCE}. "
-              "Roles still come from pi-straw-boss's role pack.", file=sys.stderr)
-    else:
-        state.pop("herdr_agents", None)
     declared = optional_plugins()
     for key in plugin_keys(state):
         if key in declared and (source := plugin_source(*declared[key])):
@@ -169,6 +160,9 @@ def plan(ctx: Context) -> None:
 
 # Global npm CLIs the default profile installs, each with the state key that records whether the user had it before install.
 GLOBAL_CLIS = ((PLAYWRITER, "playwriter_preinstalled"), (AGENT_DESKTOP, "agent_desktop_preinstalled"))
+# npm 12 runs no install script unless allowScripts covers it; agent-desktop's postinstall links its native binary, without
+# which the CLI only prints how to allow it.
+SCRIPTED_CLIS = ("agent-desktop",)
 
 
 def npm_name(spec: str) -> str:
@@ -215,9 +209,7 @@ def install_herdr_plugins(ctx: Context) -> None:
 def apply(ctx: Context) -> None:
     """Install pi, its tools, and every owned package, then write the package list in the order pi expects."""
     home, state, agent_dir, settings_path = ctx.home, ctx.state, ctx.agent_dir, ctx.settings_path
-    old_roots = state["herdr_agents_displaced"] + state["latest_displaced"]
-    # The other form of pi-herdr-agents leaves settings even when the user had declared it first.
-    retired_ids = {package_id(value, agent_dir) for value in old_roots + ([HERDR_AGENTS_SOURCE] if ctx.herdr_root else [])}
+    retired_ids = {package_id(value, agent_dir) for value in state["latest_displaced"]}
     # An overlay checkout is not a pi package; a machine whose settings still list it from before the overlay split sheds it.
     if overlay := overlay_root():
         retired_ids.add(package_id(str(overlay), agent_dir))
@@ -237,7 +229,9 @@ def apply(ctx: Context) -> None:
                     listed = subprocess.run(["npm", "ls", "-g", "--depth=0", npm_name(spec)], capture_output=True, check=False)
                     state[preinstalled] = listed.returncode == 0
                     ctx.save()
-                external.run(["npm", "install", "-g", spec], home)
+                name = npm_name(spec)
+                allow = [f"--allow-scripts={name}"] if name in SCRIPTED_CLIS else []
+                external.run(["npm", "install", "-g", spec, *allow], home)
         external.run(["herdr", "integration", "install", "pi"], home)
         state["integration_installed"] = True
         ctx.save()
@@ -288,11 +282,12 @@ def apply(ctx: Context) -> None:
     declared = [source if package_source(source).startswith(("npm:", "git:")) else
                 next((value for value in current if package_id(value, agent_dir) == package_id(source, agent_dir)), source)
                 for source in owned]
+    anchorloop_id = package_id(state["anchorloop"], agent_dir)
+    declared = [without_upstream_ttsr(value) if package_id(value, agent_dir) == anchorloop_id else value for value in declared]
     gone_ids = {package_id(value, agent_dir) for value in ctx.gone_plugins}
     settings["packages"] = [value for value in unique_packages(unmanaged + declared, agent_dir)
                             if package_id(value, agent_dir) not in gone_ids]
     write_json(settings_path, settings)
-    state.pop("herdr_agents_displaced")
     state.pop("latest_displaced")
 
 
@@ -302,7 +297,8 @@ def restore(ctx: Context) -> None:
     resources.uninstall_ported_resources(home, state)
     previous_packages = state.get("previous_packages", [])
     previous_ids = {package_id(value, agent_dir) for value in previous_packages}
-    managed_packages = owned_packages(state) + local_packages(state)
+    # A pi-herdr-agents checkout an install recorded before it was retired goes too, when no install has run since to remove it.
+    managed_packages = owned_packages(state) + local_packages(state) + ([state["herdr_agents"]] if state.get("herdr_agents") else [])
     optional = [state[key] for key in plugin_keys(state) if state.get(key)]
     owned = {package_id(value, agent_dir) for value in managed_packages} - previous_ids
     if not ctx.skip_external:
@@ -330,12 +326,9 @@ def restore(ctx: Context) -> None:
     prior = {package_id(value, agent_dir): value for value in previous_packages}
     settings["packages"] = [prior.get(package_id(package, agent_dir), package) for package in settings.get("packages", [])
                             if package_id(package, agent_dir) not in owned]
-    # The override replaced a release the user had declared before install; put that spec back like a retired package.
-    displaced = [package for package in previous_packages if state.get("herdr_agents")
-                 and package_id(package, agent_dir) == package_id(HERDR_AGENTS_SOURCE, agent_dir)]
     # A package the user had before install and the profile shed comes back with the rest.
     dropped_ids = {package_id(package, agent_dir) for package in profile_dropped(state)}
-    displaced += [package for package in previous_packages if package_id(package, agent_dir) in dropped_ids]
+    displaced = [package for package in previous_packages if package_id(package, agent_dir) in dropped_ids]
     for package in [*state.get("retired_packages", []), *displaced]:
         if package not in settings["packages"]:
             if not ctx.skip_external:

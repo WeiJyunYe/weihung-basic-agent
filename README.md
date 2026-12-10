@@ -1,6 +1,6 @@
 # weihung-basic-agent
 
-A user-root setup for [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) that installs standalone. One command links its skills, rules, and role overrides into your home directory, installs pi and a pinned set of pi packages, generates `~/.pi/agent/AGENTS.md`, and sets model routing for [pi-herdr-agents](https://github.com/giuseppecrj/pi-herdr-agents) in Herdr.
+A user-root setup for [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) that installs standalone. One command links its skills and rules into your home directory, installs pi and a pinned set of pi packages, generates `~/.pi/agent/AGENTS.md`, and sets model routing for the subagents [pi-straw-boss](https://www.npmjs.com/package/pi-straw-boss) hosts in Herdr.
 
 ## Install
 
@@ -16,6 +16,7 @@ Then start `pi` inside Herdr and run `/login` for the providers you use.
 
 - `--skip-external` writes configuration only: no npm, pi package, Herdr, or network installs.
 - `--home PATH` installs into another home directory, for a throwaway smoke test.
+- `--models-file PATH` sets this host's [model routing](docs/reference.md#models) and remembers the file for later installs; `--no-models-file` returns to the profile's shared routing.
 - `--force` backs up conflicting targets to `~/.local/state/weihung-agent-root/backups/<timestamp>/` before replacing them; without it a conflict stops the install.
 - `bash scripts/uninstall.sh` removes what the install added and restores what it backed up.
 
@@ -23,15 +24,15 @@ The installer never overwrites a file you own silently, and it is idempotent: re
 
 ## What you get
 
-- **Skills** in `skills/`: `orchestrate`, `agent-desktop`, `reflecting-to-root`, `maintaining-pi-setup`, `publishing-pi-extensions`, `recording-with-obs`, `going-to-sleep`; plus the pinned [`statechart`](https://github.com/cursor/plugins/tree/main/harness/pstack/claude-code/skills/statechart) skill (TLA+ model checking with TLC; needs Java 11 or later), fetched at a fixed revision.
-- **Rules** in `rules/`: conventions for Git, deployment, dependencies, architecture, UI, Go, Python, shell, TypeScript, and Markdown, plus stream rules that block known command mistakes.
-- **Model routing** for the `pi-herdr-agents` roles (pi-straw-boss ships the roles themselves) in `pi/herdr-agents-models.json` (and `pi/herdr-agents-models.unattended.json` for the unattended profile).
-- **Extensions** in `pi/extensions/`: auto thinking level, idle compaction, quota resume, batch guard, monitor hold, and the Playwriter relay.
+- **Skills** in `skills/`: `orchestrate`, `agent-desktop`, `maintaining-pi-setup`, `publishing-pi-extensions`, `recording-with-obs`, `going-to-sleep`, `briefing-gpt-agents`; plus the pinned [`statechart`](https://github.com/cursor/plugins/tree/main/harness/pstack/claude-code/skills/statechart) skill (TLA+ model checking with TLC; needs Java 11 or later), fetched at a fixed revision.
+- **Rules** in `rules/`: conventions for Git, deployment, dependencies, architecture, UI, Go, Python, shell, TypeScript, and Markdown, plus stream rules that basic's TTSR extension uses to block known command mistakes.
+- **Model routing** for the subagent roles pi-straw-boss ships and hosts in `pi/herdr-agents-models.json` (and `pi/herdr-agents-models.unattended.json` for the unattended profile).
+- **Extensions** in `pi/extensions/`: auto thinking level, idle compaction, quota resume, batch guard, monitor hold, the Playwriter relay, and TTSR.
 - **Instructions**: `pi/AGENTS.md.in` becomes `~/.pi/agent/AGENTS.md`.
 
 ## Layering your own material
 
-`bash scripts/install.sh --overlay PATH` layers a second checkout over this one: its `skills/` link beside ours, its `pi/AGENTS.append.md` is appended to the generated `AGENTS.md`, its `pi/trust.json` (`{"trusted": ["~/dir", ...]}`) marks directories trusted in `~/.pi/agent/trust.json`, and its `overlay.json` can declare optional plugins. That keeps personal or company material in a private repository while this one stays public.
+`bash scripts/install.sh --overlay PATH` layers a second checkout over this one: its `skills/` link beside ours, its `pi/AGENTS.append.md` is appended to the generated `AGENTS.md`, its `pi/trust.json` (`{"trusted": ["~/dir", ...]}`) marks directories trusted in `~/.pi/agent/trust.json`, its `claude/settings.json` merges into Claude Code's `~/.claude/settings.json` (top-level keys, and each entry of an object such as `env`), and its `overlay.json` can declare optional plugins. Its `pi/mcp.json` adds `mcpServers` to the MCP adapter, and `overlay.json` can list exact Python CLI pins in `uvTools` (for example, `["ruff==0.10.0"]`). That keeps personal or company material in a private repository while this one stays public.
 
 ### Make your own overlay
 
@@ -73,7 +74,11 @@ The installer does not pull this repository: run `git pull` here before re-insta
 
 ### What an overlay cannot change
 
-An overlay adds; it does not replace. A skill name that exists in both repositories stops the install. Rules (`rules/`), model routing (`pi/herdr-agents-models.json`), extensions (`pi/extensions/`), and the base text of `pi/AGENTS.md.in` come only from this repository. To change those, fork it and point your overlay's installer at the fork.
+An overlay adds; it does not replace.
+A skill name that exists in both repositories stops the install.
+Rules (`rules/`), extensions (`pi/extensions/`), and the base text of `pi/AGENTS.md.in` come only from this repository.
+To change those, fork it and point your overlay's installer at the fork.
+Model routing comes from the install profile unless you pass `--models-file PATH`.
 
 ## Tests
 

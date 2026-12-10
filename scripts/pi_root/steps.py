@@ -4,7 +4,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
-from . import configs, instructions, packages, tower_mode, unattended
+from . import agy, agy_config, configs, instructions, overlay_tools, packages, tower_mode, unattended
 from .context import Context
 from .jsonfile import read_json
 from .paths import MARKER, overlay_root
@@ -28,20 +28,30 @@ STEPS = (
     Step("ui", configs.apply_ui, configs.restore_ui),
     Step("herdr-models", configs.apply_herdr_models, configs.restore_herdr_models),
     Step("overlay-models", configs.apply_overlay_models, configs.restore_overlay_models),
+    Step("overlay-mcp", configs.apply_overlay_servers, configs.restore_overlay_servers),
+    Step("overlay-uv-tools", overlay_tools.apply, overlay_tools.restore),
     Step("overlay-trust", configs.apply_overlay_trust, configs.restore_overlay_trust),
+    Step("overlay-claude-settings", configs.apply_overlay_claude_settings, configs.restore_overlay_claude_settings),
     Step("compaction", configs.apply_compaction, configs.restore_compaction),
     Step("tower-mode", tower_mode.apply, tower_mode.restore),
-    # Last to apply and first to restore: pi packages, the tools they need, and the resources ported beside them.
+    # pi packages, the tools they need, and the resources ported beside them.
     Step("packages", packages.apply, packages.restore),
+    # Antigravity CLI, when agy is on PATH; last, so it reads what the steps above settled.
+    Step("agy-config", agy_config.apply, agy_config.restore),
+    # Last: a plugin that left its pin fails here, after every other step applied.
+    Step("agy-safety-net", agy.apply_safety_net, agy.restore_safety_net),
 )
 
 
-def install(home: Path, skip_external: bool, force: bool, herdr_root: str | None = None, profile: str | None = None) -> None:
+def install(home: Path, skip_external: bool, force: bool, profile: str | None = None,
+            *, models_file: Path | None = None, no_models_file: bool = False) -> None:
     marker = home / MARKER
     state = read_json(marker)
     # A run without --profile keeps the recorded one, so the scheduled bare install never reverts an unattended box.
     profile = profile or state.get("profile", unattended.DEFAULT)
-    ctx = Context(home, state, skip_external, force, herdr_root, first_install=not marker.exists(), profile=profile)
+    models_override = configs.load_models_override(state, models_file, no_models_file)
+    ctx = Context(home, state, skip_external, force, first_install=not marker.exists(), profile=profile,
+                  models_override=models_override)
     ctx.state["profile"] = profile
     # The overlay is recorded with the first step's marker save, so a later run without --overlay keeps it.
     if overlay := overlay_root():
@@ -49,6 +59,8 @@ def install(home: Path, skip_external: bool, force: bool, herdr_root: str | None
     else:
         ctx.state.pop("overlay", None)
     # Planning writes nothing, so an install that stops at its first step leaves no marker behind.
+    configs.overlay_servers()
+    overlay_tools.pins()
     packages.plan(ctx)
     for step in STEPS:
         step.apply(ctx)

@@ -5,6 +5,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_SCRIPT="$REPO_ROOT/scripts/install.sh"
 UNINSTALL_SCRIPT="$REPO_ROOT/scripts/uninstall.sh"
+# shellcheck source=tests/support/no-agy.sh
+source "$REPO_ROOT/tests/support/no-agy.sh"
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2

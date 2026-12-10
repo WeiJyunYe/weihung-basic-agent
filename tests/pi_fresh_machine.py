@@ -10,7 +10,7 @@ from pathlib import Path
 from support.statechart import make_pin
 
 ROOT = Path(__file__).resolve().parent.parent
-ANCHORLOOP_PACKAGE = "npm:pi-anchorloop@2.16.8"
+ANCHORLOOP_PACKAGE = "npm:pi-anchorloop@3.13.0"
 PINS = (ROOT / "scripts/pi_root/pins.py").read_text()
 
 
@@ -22,6 +22,7 @@ def pinned(pattern: str) -> tuple[str, ...]:
 
 STRAW_BOSS = pinned(r'"(npm:pi-straw-boss@[^"]+)"')[0]
 AGENT_DESKTOP = pinned(r'AGENT_DESKTOP = "([^"]+)"')[0]
+SAFETY_NET = pinned(r'"npm:(cc-safety-net@[^"]+)"')[0]
 # Each Herdr plugin as (id, repository path, tag).
 HERDR_PLUGINS = [match[:3] for match in re.findall(r'\("(wayne930242\.[^"]+)", "([^"]+)", "([^"]+)", "([^"]+)"\)', PINS)]
 assert [plugin_id for plugin_id, _, _ in HERDR_PLUGINS] == ["wayne930242.straw-boss", "wayne930242.straw-boss-reaper"], HERDR_PLUGINS
@@ -72,7 +73,10 @@ if '--prefix' in args:
     subprocess.run(["git", "-C", str(pi_skills), "add", "."], check=True)
     subprocess.run(["git", "-C", str(pi_skills), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fixture"], check=True)
     # An optional plugin whose `pi` calls fail must not stop the install or uninstall.
-    write(bin_dir / "pi", f"#!/bin/sh\necho \"$@\" >> '{calls}'\ncase \"$*\" in */beta) exit 1;; esac\n", True)
+    # Each call also logs the allow-git opt-in it saw, which npm 12 needs to fetch pi-straw-boss's git dependency.
+    allow_git = base / "pi-allow-git.log"
+    write(bin_dir / "pi", f"#!/bin/sh\necho \"$@\" >> '{calls}'\necho \"${{npm_config_allow_git:-unset}} $*\" >> '{allow_git}'\n"
+          "case \"$*\" in */beta) exit 1;; esac\n", True)
     overlay = base / "overlay"
     write(overlay / "overlay.json", '{"plugins": {"alpha": {"name": "alpha", "variable": "PI_ALPHA_ROOT", "path": "../no-alpha"}, "beta": {"name": "beta", "variable": "PI_BETA_ROOT", "path": "../no-beta"}}}')
     herdr_calls = base / "herdr-calls"
@@ -96,8 +100,24 @@ case "$1 $2" in
     ;;
 esac
 """, True)
-    env = {**os.environ, "HOME": str(home), "PATH": f"{bin_dir}:{os.environ['PATH']}",
-           "WEIHUNG_OVERLAY": str(overlay),
+    # Antigravity CLI: a fake agy, and a fake npx standing in for the pinned cc-safety-net installer, which puts the plugin
+    # where `agy plugin install` would.
+    npx_calls = base / "npx-calls.log"
+    write(bin_dir / "agy", "#!/bin/sh\nexit 0\n", True)
+    # The upstream plugin branch's manifest, read before the installer runs; a file fixture keeps the test offline.
+    upstream_manifest = base / "upstream-plugin.json"
+    write(upstream_manifest, json.dumps({"name": "cc-safety-net", "version": SAFETY_NET.split("@")[1]}))
+    write(bin_dir / "npx", f"""#!/bin/sh
+echo "$@" >> '{npx_calls}'
+plugin="$HOME/.gemini/config/plugins/cc-safety-net"
+case "$*" in
+  *' install --agy-cli') mkdir -p "$plugin/.antigravity-plugin"
+    printf '{{"name": "cc-safety-net", "version": "{SAFETY_NET.split("@")[1]}"}}' > "$plugin/.antigravity-plugin/plugin.json";;
+  *' uninstall --agy-cli') rm -rf "$plugin";;
+esac
+""", True)
+    env = {**{key: value for key, value in os.environ.items() if key != "npm_config_allow_git"}, "HOME": str(home), "PATH": f"{bin_dir}:{os.environ['PATH']}",
+           "WEIHUNG_OVERLAY": str(overlay), "PI_AGY_PLUGIN_MANIFEST_URL": upstream_manifest.as_uri(),
            "TEST_TTT_FIXTURE": str(fixture), "PI_SKILLS_GIT": str(pi_skills), "TEST_NPM_CALLS": str(npm_calls), **make_pin(base)}
     agent = home / ".pi/agent"
 
@@ -106,11 +126,18 @@ esac
     assert not (agent / "alpha.json").exists()
     assert "beta not found" in result.stderr, result.stderr
     assert f"install {ANCHORLOOP_PACKAGE}" in calls.read_text().splitlines()
-    assert ANCHORLOOP_PACKAGE in json.loads((agent / "settings.json").read_text())["packages"]
+    installed = json.loads((agent / "settings.json").read_text())["packages"]
+    assert {"source": ANCHORLOOP_PACKAGE, "extensions": ["-pi/ttsr.ts"]} in installed
+    assert ANCHORLOOP_PACKAGE not in installed
     assert f"install {STRAW_BOSS}" in calls.read_text().splitlines()
     assert STRAW_BOSS in json.loads((agent / "settings.json").read_text())["packages"]
-    assert "install -g playwriter@0.12.0" in npm_calls.read_text().splitlines()
-    assert f"install -g {AGENT_DESKTOP}" in npm_calls.read_text().splitlines()
+    assert "install -g playwriter@0.15.1" in npm_calls.read_text().splitlines()
+    assert f"install -g {AGENT_DESKTOP} --allow-scripts=agent-desktop" in npm_calls.read_text().splitlines()
+    assert f"all install {STRAW_BOSS}" in allow_git.read_text().splitlines()
+    assert npx_calls.read_text().splitlines() == [f"-y {SAFETY_NET} install --agy-cli"], npx_calls.read_text()
+    assert (home / ".gemini/config/AGENTS.md").is_file()
+    assert "codebase-memory-mcp" in json.loads((home / ".gemini/config/mcp_config.json").read_text())["mcpServers"]
+    assert all(line.startswith("all ") for line in allow_git.read_text().splitlines()), allow_git.read_text()
     pi_from_npm = "install -g @earendil-works/pi-coding-agent@latest"
     assert npm_calls.read_text().splitlines().count(pi_from_npm) == 1
     # A pi from pi's own installer stays the only pi: no npm copy is added beside it.
@@ -133,6 +160,8 @@ esac
     assert f"github:{STRAW_BOSS_PLUGIN[0]}@{STRAW_BOSS_PLUGIN[1]}" in herdr_plugins.read_text()
     # Uninstall removes the plugins install added.
     run("uninstall.sh", home, env)
+    assert npx_calls.read_text().splitlines()[-1] == f"-y {SAFETY_NET} uninstall --agy-cli", npx_calls.read_text()
+    assert not (home / ".gemini").exists(), sorted(str(path) for path in (home / ".gemini").rglob("*"))
     assert not any(plugin_id in herdr_plugins.read_text() for plugin_id, _, _ in HERDR_PLUGINS)
     run("install.sh", home, env)
 
@@ -163,4 +192,14 @@ esac
         assert "herdr_web_ui_preinstalled" not in json.loads(marker.read_text())
         run("uninstall.sh", home, env)
         herdr_plugins.unlink(missing_ok=True)
+
+    # pi-pins.py auto runs this same install: an upstream plugin ahead of the pin, or an unreachable one, skips the installer
+    # with one warning and the install still succeeds.
+    write(upstream_manifest, json.dumps({"name": "cc-safety-net", "version": "99.0.0"}))
+    for url, expected in ((upstream_manifest.as_uri(), "99.0.0"), ((base / "offline.json").as_uri(), "could not read")):
+        logged = len(npx_calls.read_text().splitlines())
+        result = run("install.sh", home, {**env, "PI_AGY_PLUGIN_MANIFEST_URL": url})
+        assert expected in result.stderr and "no guard" in result.stderr, result.stderr
+        assert len(npx_calls.read_text().splitlines()) == logged, npx_calls.read_text()
+        run("uninstall.sh", home, env)
     print("pi fresh machine: pass")

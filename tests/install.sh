@@ -6,6 +6,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_SCRIPT="$REPO_ROOT/scripts/install.sh"
 UNINSTALL_SCRIPT="$REPO_ROOT/scripts/uninstall.sh"
 unset WEIHUNG_OVERLAY
+# shellcheck source=tests/support/no-agy.sh
+source "$REPO_ROOT/tests/support/no-agy.sh"
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -91,7 +93,7 @@ from pathlib import Path
 
 install = sys.argv[1]
 sys.path.insert(0, str(Path(install).resolve().parent))
-from pi_root.pins import BRIDGE_SOURCE, HERDR_AGENTS_SOURCE, PACKAGES
+from pi_root.pins import BRIDGE_SOURCE, CLAUDE_RULES_SOURCE, PACKAGES
 
 
 def run(home, *args):
@@ -117,30 +119,33 @@ with tempfile.TemporaryDirectory() as directory:
     settings = json.loads((home / ".pi/agent/settings.json").read_text())
     assert len(settings["packages"]) == len(PACKAGES) + 2, settings  # the pinned packages, anchorloop, and this package
     assert settings["packages"][0] == BRIDGE_SOURCE, settings
-    assert settings["packages"][1] == HERDR_AGENTS_SOURCE, settings
+    assert not any("pi-herdr-agents" in (p["source"] if isinstance(p, dict) else p) for p in settings["packages"]), settings
     assert not any("pi-herdr-roles" in (p["source"] if isinstance(p, dict) else p) for p in settings["packages"]), settings
     sources = [package["source"] if isinstance(package, dict) else package for package in settings["packages"]]
     registry = [source.removeprefix("npm:") for source in sources if source.startswith("npm:")]
     assert registry and all("@" in name[1:] for name in registry), registry
     assert {"source": "npm:@sherif-fanous/pi-catppuccin@0.3.0", "themes": ["themes/catppuccin-mocha.json"]} in settings["packages"], settings
-    assert "npm:@juicesharp/rpiv-todo@2.15.0" in sources and "npm:cc-safety-net@2.7.14" in sources, sources
+    todo_ledger, = [pin for pin in PACKAGES if isinstance(pin, str) and pin.startswith("npm:pi-todo-ledger@")]
+    assert todo_ledger in sources and "npm:cc-safety-net@2.9.2" in sources, sources
+    assert not any(s.startswith("npm:@juicesharp/rpiv-todo@") for s in sources), sources
     assert "npm:pi-codex-image-gen@0.3.2" in sources and "npm:pi-web-access@0.48.0" in sources, sources
-    assert "npm:pi-robot-hand@0.8.0" in sources and not any("pi-secret-drop" in source for source in sources), sources
+    robot_hand, = [pin for pin in PACKAGES if isinstance(pin, str) and pin.startswith("npm:pi-robot-hand@")]
+    assert robot_hand in sources and not any("pi-secret-drop" in source for source in sources), sources
     assert not any("pi-phoenix-otel" in source for source in sources), sources
     assert "npm:@pify/memory@0.14.1" in sources, sources
     assert "npm:pi-loop-monitor@0.2.8" in sources, sources
-    assert "npm:@narumitw/pi-goal@0.55.3" in sources, sources
-    assert {"source": "npm:pi-code@1.9.0", "extensions": ["extensions/claude-rules.ts"]} in settings["packages"], settings
-    assert not any("pi-todo" in source or "pi-curated-themes" in source for source in sources), sources
+    assert "npm:@narumitw/pi-goal@0.55.12" in sources, sources
+    assert {"source": CLAUDE_RULES_SOURCE, "extensions": ["extensions/claude-rules.ts"]} in settings["packages"], settings
+    assert not any(s.startswith("npm:pi-todo@") or "pi-curated-themes" in s for s in sources), sources
     assert not {"defaultProvider", "defaultModel", "defaultThinkingLevel", "enabledModels"} & set(settings), settings
     assert settings["theme"] == "catppuccin-mocha", settings
-    assert settings["enableInstallTelemetry"] is False, settings
+    assert "enableInstallTelemetry" not in settings, settings
     assert settings["editorPaddingX"] == 1, settings
     assert settings["collapseChangelog"] is True, settings
     assert settings["terminal"]["showTerminalProgress"] is True, settings
     assert settings["terminal"]["images"] == "kitty", settings
     assert settings["compaction"] == {"modelOverrides": {"claude-bridge/claude-opus-5-5": {"reserveTokens": 500000}, "claude-bridge/claude-sonnet-5-5": {"reserveTokens": 500000}}}, settings
-    assert "powerline" not in settings and "npm:pi-open-tui@0.4.6" in settings["packages"], settings
+    assert "powerline" not in settings and "npm:pi-open-tui@0.4.10" in settings["packages"], settings
     mcp = json.loads((home / ".pi/agent/mcp-adapter.json").read_text())
     assert mcp["settings"] == {"hostConfigDiscovery": "on", "namespaceProxyTools": False}, mcp
     assert mcp["mcpServers"]["codebase-memory-mcp"] == {"command": str(home.resolve() / ".local/bin/codebase-memory-mcp")}, mcp
@@ -155,7 +160,8 @@ with tempfile.TemporaryDirectory() as directory:
     repo_models = json.loads((Path(install).resolve().parents[1] / "pi/herdr-agents-models.json").read_text())
     assert config == {"status": {"enabled": True}, "panes": {"mode": "split", "direction": "right"}, "models": repo_models}, config
     assert not (home / ".pi/agent/herdr-agents/roles").exists()
-    assert "claude-bridge/" not in (home / ".pi/agent/AGENTS.md").read_text()
+    # Role models stay in config; the explicit Fable dispatch is the one exception.
+    assert "claude-bridge/" not in text.replace('model: "claude-bridge/claude-fable-5-2"', "", 1)
 PY
 }
 

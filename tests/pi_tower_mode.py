@@ -77,5 +77,18 @@ class TowerModeRuleTests(unittest.TestCase):
         self.assertNotIn("tower-mode", (ROOT / "pi/AGENTS.md.in").read_text())
 
 
+class CapacityRuleTests(unittest.TestCase):
+    def test_the_unattended_rule_weighs_tickets_and_batches_trains(self):
+        text = (ROOT / "pi/AGENTS.unattended.md.in").read_text()
+        self.assertIn("`metadata.points`", text)
+        self.assertIn("Idle capacity is work", text)
+        self.assertIn("a ticket that shares files with it waits, queued, for the next train", text)
+        self.assertIn("60 minutes after its oldest ticket joined", text)
+        self.assertIn("a gate is never skipped", text)
+        self.assertIn("must list exactly the tickets merged into the frozen train", text)
+        self.assertIn("Drop every ticket of the order that did not ride it", text)
+        self.assertIn("run `ttt order review <order> <ticket>` again when it joins its next train", text)
+
+
 if __name__ == "__main__":
     unittest.main()

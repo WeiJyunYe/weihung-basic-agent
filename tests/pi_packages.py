@@ -11,11 +11,38 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from pi_root import external, packages, resources, steps
-from support.pi import fake_npm_install, run_script
+from support.pi import ROOT, fake_npm_install, path_without_agy, run_script
 from support.statechart import make_pin
+
+# The steps run as on a machine without Antigravity CLI; tests/pi_agy.py covers it.
+os.environ["PATH"] = path_without_agy()
+
+
+ANCHORLOOP_SOURCE = "npm:pi-anchorloop@3.13.0"
+ANCHORLOOP_ENTRY = {"source": ANCHORLOOP_SOURCE, "extensions": ["-pi/ttsr.ts"]}
+
+
+def anchorloop_entries(installed: list[packages.Package]) -> list[packages.Package]:
+    return [item for item in installed if packages.package_source(item).rsplit("/", 1)[-1].split("@", 1)[0]
+            in {"aaaav", "anchorloop", "npm:pi-aaaav", "npm:pi-anchorloop"}]
 
 
 class PackageTests(unittest.TestCase):
+    def test_install_loads_basic_ttsr_without_loading_anchorloops_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            agent = home / ".pi/agent"
+            agent.mkdir(parents=True)
+            (agent / "settings.json").write_text(json.dumps({"packages": [ANCHORLOOP_SOURCE]}))
+            unset = {key: value for key, value in os.environ.items() if key != "PI_ANCHORLOOP_ROOT"}
+            with mock.patch.dict("os.environ", unset, clear=True):
+                run_script("install.sh", home, "--skip-external")
+            installed = json.loads((agent / "settings.json").read_text())["packages"]
+            self.assertEqual(anchorloop_entries(installed), [ANCHORLOOP_ENTRY])
+            self.assertIn(str(ROOT), installed)
+            manifest = json.loads((ROOT / "package.json").read_text())
+            self.assertIn("./pi/extensions/ttsr.ts", manifest["pi"]["extensions"])
+
     def test_package_identity_ignores_the_npm_version(self):
         agent = Path("/unused")
         self.assertEqual(packages.package_id("npm:pi-lens@4.4.7", agent), "npm:pi-lens")
@@ -35,7 +62,7 @@ class PackageTests(unittest.TestCase):
             with mock.patch.dict("os.environ", unset, clear=True):
                 run_script("install.sh", home, "--skip-external")
             installed = json.loads((agent / "settings.json").read_text())["packages"]
-            self.assertEqual([item for item in installed if "aaaav" in item or "anchorloop" in item], ["npm:pi-anchorloop@2.16.8"])
+            self.assertEqual(anchorloop_entries(installed), [ANCHORLOOP_ENTRY])
 
     def test_the_pi_aaaav_package_gives_way_to_pi_anchorloop(self):
         earlier = "npm:pi-aaaav@1.3.4"
@@ -49,7 +76,7 @@ class PackageTests(unittest.TestCase):
             with mock.patch.dict("os.environ", unset, clear=True):
                 run_script("install.sh", home, "--skip-external")
             installed = json.loads((agent / "settings.json").read_text())["packages"]
-            self.assertEqual([item for item in installed if "aaaav" in item or "anchorloop" in item], ["npm:pi-anchorloop@2.16.8"])
+            self.assertEqual(anchorloop_entries(installed), [ANCHORLOOP_ENTRY])
 
     def test_an_aaaav_git_install_the_state_never_recorded_is_removed_too(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -62,7 +89,7 @@ class PackageTests(unittest.TestCase):
             with mock.patch.dict("os.environ", unset, clear=True):
                 run_script("install.sh", home, "--skip-external")
             installed = json.loads((agent / "settings.json").read_text())["packages"]
-            self.assertEqual([item for item in installed if "aaaav" in item or "anchorloop" in item], ["npm:pi-anchorloop@2.16.8"])
+            self.assertEqual(anchorloop_entries(installed), [ANCHORLOOP_ENTRY])
 
     def test_session_hoarder_leaves_a_machine_that_already_installed_it(self):
         hoarder = "npm:@moyai/pi-session-hoarder@0.2.0"
@@ -100,7 +127,7 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(packages.anchorloop_source(), str(checkout.resolve()))
         unset = {key: value for key, value in os.environ.items() if key != "PI_ANCHORLOOP_ROOT"}
         with mock.patch.dict("os.environ", unset, clear=True):
-            self.assertEqual(packages.anchorloop_source(), "npm:pi-anchorloop@2.16.8")
+            self.assertEqual(packages.anchorloop_source(), ANCHORLOOP_SOURCE)
 
     def test_leaving_a_checkout_override_removes_the_checkout(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -113,13 +140,12 @@ class PackageTests(unittest.TestCase):
             (agent / "settings.json").write_text("{}")
             run_script("install.sh", home, "--skip-external", env={"PI_ANCHORLOOP_ROOT": str(checkout)})
             first = json.loads((agent / "settings.json").read_text())["packages"]
-            self.assertNotIn("npm:pi-anchorloop@2.16.8", first)
-            self.assertTrue(any("anchorloop" in item for item in first), first)
+            self.assertEqual(anchorloop_entries(first), [{"source": str(checkout.resolve()), "extensions": ["-pi/ttsr.ts"]}])
             unset = {key: value for key, value in os.environ.items() if key != "PI_ANCHORLOOP_ROOT"}
             with mock.patch.dict("os.environ", unset, clear=True):
                 run_script("install.sh", home, "--skip-external")
             second = json.loads((agent / "settings.json").read_text())["packages"]
-            self.assertEqual([item for item in second if "anchorloop" in item], ["npm:pi-anchorloop@2.16.8"])
+            self.assertEqual(anchorloop_entries(second), [ANCHORLOOP_ENTRY])
 
     def test_previous_git_bridge_revision_is_restored(self):
         old = "git:github.com/wayne930242/pi-claude-bridge@old-commit"
@@ -228,7 +254,7 @@ class PackageTests(unittest.TestCase):
             with mock.patch.object(external, "run", fake_run), mock.patch.object(external, "require"), \
                     mock.patch.object(resources, "install_statechart"):
                 steps.install(home, skip_external=False, force=False)
-            self.assertEqual(uninstalled, [["pi-phoenix-otel", "--prefix", str(agent / "npm"), "--legacy-peer-deps"]])
+            self.assertEqual(uninstalled, [["pi-phoenix-otel", "--prefix", str(agent / "npm"), "--legacy-peer-deps", "--allow-git=all"]])
             self.assertFalse(quotas.exists())
 
     def test_the_unattended_profile_filters_owned_packages_by_name_not_version(self):
@@ -294,8 +320,8 @@ class PackageTests(unittest.TestCase):
                 self.assertTrue((home / ".pi/agent/skills/pi-skills").is_symlink())
                 self.assertTrue((home / ".agents/skills/statechart/SKILL.md").is_file())
                 steps.install(home, skip_external=False, force=False, profile="unattended")
-            self.assertIn("npm:cc-safety-net@2.7.14", removed)
-            self.assertNotIn("npm:pi-robot-hand@0.8.0", json.loads(settings.read_text())["packages"])
+            self.assertIn("npm:cc-safety-net@2.9.2", removed)
+            self.assertNotIn("npm:pi-robot-hand@0.8.1", json.loads(settings.read_text())["packages"])
             self.assert_ttt_without_pi_skills(home)
 
     def test_a_fresh_unattended_install_brings_ttt_and_no_pi_skills(self):
@@ -339,6 +365,141 @@ class PackageTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         self.assertIn("team-toon-tack", [pin.name for pin in module.collect_pins()])
+
+    def test_a_herdr_plugin_pin_moves_only_when_its_folder_changed(self):
+        import importlib.util
+        import subprocess
+        spec = importlib.util.spec_from_file_location("pi_pins", Path(__file__).resolve().parents[1] / "scripts/pi-pins.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertIn(("herdr", "wayne930242/pi-straw-boss/herdr-reaper"),
+                      [(pin.kind, pin.name) for pin in module.collect_pins()])
+        with tempfile.TemporaryDirectory() as directory:
+            origin = Path(directory) / "owner/repo"
+            (origin / "plugin").mkdir(parents=True)
+
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-C", str(origin), *args], check=True, capture_output=True)
+
+            git("init", "-q")
+
+            def release(path: str, text: str, tag: str) -> None:
+                (origin / path).write_text(text)
+                git("add", path)
+                git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", tag)
+                git("tag", "-a", tag, "-m", tag)
+
+            release("plugin/run.sh", "one", "v0.9.0")
+            release("other.txt", "elsewhere", "v0.10.0")
+            pin = module.Pin("herdr", "owner/repo/plugin", "v0.9.0")
+            with mock.patch.object(module, "plugin_remote", lambda repository: str(Path(directory) / repository)):
+                self.assertEqual(module.latest(pin), "v0.9.0")
+                release("plugin/run.sh", "two", "v0.11.0")
+                release("other.txt", "again", "v0.12.0")
+                module._clones.clear()
+                self.assertEqual(module.latest(pin), "v0.12.0")
+        self.assertEqual(pin.quoted("v0.12.0"), '"owner/repo/plugin", "v0.12.0"')
+
+    def test_the_fork_report_names_drift_closed_prs_and_a_return_to_npm(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("pi_pins", Path(__file__).resolve().parents[1] / "scripts/pi-pins.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(set(module.FORK_BRANCHES), {name for name, fork in module.FORKS.items() if not fork.pinned_by})
+        for name, fork in module.FORKS.items():
+            if not fork.pinned_by:
+                self.assertRegex(module.fork_pin(name, fork), r"^[0-9a-f]{40}$")
+        pinned = "a" * 40
+
+        def fake(head, behind, states):
+            def gh_api(path, _jq):
+                if path == "repos/up/stream":
+                    return "main"
+                if path.startswith("repos/me/fork/compare/"):
+                    return f"3 {behind}"
+                if path.startswith("repos/me/fork/branches/"):
+                    return head
+                if path.startswith("repos/up/stream/tags"):
+                    return "v1.2.0\nv1.10.0\nnightly"
+                if path.startswith("repos/up/stream/pulls/"):
+                    return states[int(path.rsplit("/", 1)[1])]
+                if path.startswith("repos/up/stream/compare/v1.10.0..."):
+                    return "behind" if path.endswith("...released") else "ahead"
+                raise AssertionError(path)
+            return gh_api
+
+        def report(fork, head, behind, states):
+            with mock.patch.object(module, "gh_api", fake(head, behind, states)), \
+                 mock.patch.object(module, "fork_pin", lambda _name, _fork: pinned):
+                return module.fork_report("github.com/me/fork", fork)
+
+        lines, actions = report(module.Fork("x/y", "up/stream", (1, 2)), pinned, "0",
+                                {1: "open -", 2: "merged unreleased"})
+        self.assertIn("newest tag v1.10.0", lines[0])
+        self.assertIn("  #2: merged, unreleased", lines)
+        self.assertEqual(actions, [])
+        _, actions = report(module.Fork("x/y", "up/stream", (1, 2), kept=(2,)), "b" * 40, "4",
+                            {1: "closed -", 2: "closed -"})
+        self.assertEqual(len(actions), 3)
+        self.assertIn("bump github.com/me/fork", actions[0])
+        self.assertIn("4 upstream commits missing", actions[1])
+        self.assertIn("#1;", actions[2])
+        self.assertNotIn("#2", actions[2])
+        _, actions = report(module.Fork("x/y", "up/stream", (1,)), pinned, "0", {1: "merged released"})
+        self.assertEqual(actions, ["upstream released every carried PR: return to the npm release (see pins.py)"])
+
+    def test_auto_holds_pi_straw_boss_while_a_train_runs(self):
+        # Installing a new pi-straw-boss restarts the sb server, which drops a live train's records (2026-11-21 07:42Z).
+        import importlib.util
+        import subprocess
+        spec = importlib.util.spec_from_file_location("pi_pins", Path(__file__).resolve().parents[1] / "scripts/pi-pins.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as directory:
+            cli = Path(directory) / "cli.mjs"
+            with mock.patch.object(module, "SB_CLI", Path(directory) / "missing.mjs"):
+                self.assertIsNone(module.train_hold(), "no sb installed: no server, nothing to hold")
+            cli.write_text("")
+            done = lambda out, code=0: subprocess.CompletedProcess([], code, out, "boom")
+            with mock.patch.object(module, "SB_CLI", cli):
+                with mock.patch.object(module.subprocess, "run", lambda *a, **k: done('{"trains":[]}')):
+                    self.assertIsNone(module.train_hold())
+                with mock.patch.object(module.subprocess, "run", lambda *a, **k: done('{"trains":[{"project":"mc","app":"fe2","code":"2026-11-21-x"}]}')):
+                    self.assertRegex(module.train_hold(), r"train mc/fe2 2026-11-21-x is live")
+                with mock.patch.object(module.subprocess, "run", lambda *a, **k: done("", 1)):
+                    self.assertRegex(module.train_hold(), r"train status could not be read")
+        pins = [module.Pin("npm", "npm:pi-straw-boss", "1.0.0"), module.Pin("npm", "npm:pi-code", "1.0.0")]
+        tried = []
+        with mock.patch.object(module, "skip_reason", lambda: None), \
+             mock.patch.object(module, "collect_pins", lambda: pins), \
+             mock.patch.object(module, "latest_all", lambda chosen: ["2.0.0" for _ in chosen]), \
+             mock.patch.object(module, "load_state", lambda: {"rejected": {}}), \
+             mock.patch.object(module, "save_state", lambda state: tried.append(("state", state))), \
+             mock.patch.object(module, "failing_tests", lambda: set()), \
+             mock.patch.object(module, "notify", lambda message: tried.append(("notify", message))), \
+             mock.patch.object(module, "attempt", lambda names, _failing: tried.append(("attempt", names))), \
+             mock.patch.object(module, "train_hold", lambda: "train mc/fe2 2026-11-21-x is live"):
+            module.auto()
+        self.assertIn(("attempt", ["pi-code"]), tried, "the other pins still move")
+        self.assertEqual(next(state for kind, state in tried if kind == "state"), {"rejected": {}}, "a held pin is not rejected")
+        self.assertTrue(any(kind == "notify" and "Held pi-straw-boss@2.0.0" in message for kind, message in tried))
+        # A train that starts while the tests run: attempt holds sb at the install, and auto must not report it updated (EIR-F001).
+        tried.clear()
+        late = lambda names, _failing: (tried.append(("attempt", names)), "Held pi-straw-boss@2.0.0: train mc/fe2 x is live")[1] if "pi-straw-boss" in names else None
+        with mock.patch.object(module, "skip_reason", lambda: None), \
+             mock.patch.object(module, "collect_pins", lambda: pins), \
+             mock.patch.object(module, "latest_all", lambda chosen: ["2.0.0" for _ in chosen]), \
+             mock.patch.object(module, "load_state", lambda: {"rejected": {}}), \
+             mock.patch.object(module, "save_state", lambda state: tried.append(("state", state))), \
+             mock.patch.object(module, "failing_tests", lambda: set()), \
+             mock.patch.object(module, "notify", lambda message: tried.append(("notify", message))), \
+             mock.patch.object(module, "attempt", late), \
+             mock.patch.object(module, "train_hold", lambda: None):
+            module.auto()
+        note = next(message for kind, message in tried if kind == "notify")
+        self.assertIn("Updated 1: pi-code.", note)
+        self.assertIn("Held pi-straw-boss@2.0.0", note)
+        self.assertEqual(next(state for kind, state in tried if kind == "state"), {"rejected": {}})
 
     def test_the_update_schedule_refuses_outside_macos(self):
         import importlib.util

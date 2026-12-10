@@ -8,11 +8,10 @@ from .jsonfile import read_json
 ROOT = Path(__file__).resolve().parents[2]
 MARKER = Path(".pi/agent/.weihung-agent-root.json")
 LOCAL_PACKAGE = str(ROOT)
-# Testing an unreleased pi-herdr-agents fix: this variable names a checkout that replaces the pinned release.
-HERDR_AGENTS_ROOT_VARIABLE = "PI_HERDR_AGENTS_ROOT"
 # Testing an unpushed anchorloop change: this variable names a checkout that replaces the latest commit.
 ANCHORLOOP_ROOT_VARIABLE = "PI_ANCHORLOOP_ROOT"
-# The pi-herdr-agents `models` object (role, default, and task models) this repository writes into its config.
+# The `models` object (role, default, and task models) this repository writes into herdr-agents/config.json, which
+# pi-straw-boss's subagent host reads.
 HERDR_MODELS = ROOT / "pi/herdr-agents-models.json"
 # The unattended install profile's role models (Opus where the default routes to Fable: the box's plan has no Fable quota).
 HERDR_MODELS_UNATTENDED = ROOT / "pi/herdr-agents-models.unattended.json"
@@ -22,6 +21,11 @@ LENS_CONFIG = Path(".pi-lens/config.json")
 OPEN_TUI_CONFIG = Path(".pi/agent/open-tui.json")
 CLAUDE_BRIDGE_CONFIG = Path(".pi/agent/claude-bridge.json")
 COMPUTER_USE_CONFIG = Path(".pi/agent/extensions/pi-computer-use.json")
+# The cc-safety-net plugin `agy plugin install` puts in Antigravity's personal plugin folder.
+AGY_SAFETY_NET_PLUGIN = Path(".gemini/config/plugins/cc-safety-net")
+# The plugin manifest on the upstream branch cc-safety-net's installer fetches; the installer tests point the variable at a fixture.
+AGY_PLUGIN_MANIFEST_URL = "https://raw.githubusercontent.com/kenryu42/cc-safety-net/plugin/.antigravity-plugin/plugin.json"
+AGY_PLUGIN_MANIFEST_URL_VARIABLE = "PI_AGY_PLUGIN_MANIFEST_URL"
 TTT_PREFIX = Path(".local/share/weihung-agent-root/team-toon-tack")
 # pi-skills ships bare skill directories without a pi manifest; its README installs it as a clone under the skills root.
 PI_SKILLS_GIT = os.environ.get("PI_SKILLS_GIT", "https://github.com/badlogic/pi-skills.git")
