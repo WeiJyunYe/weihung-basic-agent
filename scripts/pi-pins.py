@@ -47,17 +47,19 @@ class Fork(NamedTuple):
     upstream: str  # <owner>/<repo> the fork tracks
     prs: tuple[int, ...]  # upstream PRs the fork carries until upstream releases them (docs/reference.md names each)
     kept: tuple[int, ...] = ()  # PRs upstream closed unmerged that the fork keeps carrying on purpose
-    pinned_by: str | None = None  # the repository whose package.json pins this fork as a git dependency, instead of pins.py:
+    pinned_by: str | None = None  # fork_pin looks for a Git commit in this repository's package.json:
     # a fork in FORKS at its pin, or the repository of an npm pin of the same name at its release tag v<version>
     track_tag: bool = False  # compare with upstream's newest release tag (a dependency consumed by release), not its default branch
 
 
 FORKS = {
+    "github.com/wayne930242/pi-jev-compaction": Fork("fix/jev-outbound-text", "Jul1en-Lin/pi-jev-compaction", ()),
     # #123 (reviewer/judge one-shots on the isolated path) closed as superseded by #262: on upstream 0.13.0 such a call
     # gets a fresh tool-less query and no error (rerun 2026-11-20). The fork still carries its tested route, re-keyed on
     # pi's system messages, until the next fork rebase drops it; nothing breaks without it.
     "github.com/wayne930242/pi-claude-bridge": Fork("weihung-integration", "elidickinson/pi-claude-bridge", (123, 131, 133, 225, 226, 300, 301), kept=(123,)),
-    # The subagent engine pi-straw-boss hosts (@nubl/maestro); pi-straw-boss's package.json pins this fork.
+    # Older pi-straw-boss releases pinned this fork by Git commit. The current npm pin for @weihung1017/maestro
+    # has no Git reference for fork_pin to read.
     "github.com/wayne930242/maestro": Fork("weihung-integration", "nublai/maestro", (14, 15, 16, 17, 18),
                                           pinned_by="github.com/wayne930242/pi-straw-boss", track_tag=True),
 }

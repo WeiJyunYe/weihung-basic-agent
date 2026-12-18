@@ -1,18 +1,21 @@
 """The small managed settings: mcp-adapter and pi's built-in MCP."""
 
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import hashlib
 
 from pi_root import configs
-from support.pi import ROOT, run_script
+from support.pi import ROOT, expected_host_models, run_script
 
 
 class ConfigTests(unittest.TestCase):
@@ -132,11 +135,113 @@ class ConfigTests(unittest.TestCase):
 
 
 
+class CompactionTests(unittest.TestCase):
+    astra = "openai-codex/gpt-6.3-astra"
+    opus = "claude-bridge/claude-opus-5-5"
+    expected = {
+        opus: {"reserveTokens": 500_000},
+        "claude-bridge/claude-sonnet-5-5": {"reserveTokens": 500_000},
+        astra: {"reserveTokens": 27_200},
+        "openai/gpt-6.3-astra": {"reserveTokens": 27_200},
+        "openai-codex/gpt-6.2-sol": {"reserveTokens": 50_000},
+    }
+
+    def setUp(self) -> None:
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.ctx = configs.Context(Path(home.name), {})
+        self.ctx.agent_dir.mkdir(parents=True)
+        self.path = self.ctx.settings_path
+
+    def test_codex_uses_the_lower_of_90_percent_and_the_explicit_limit(self) -> None:
+        rule = {"contextWindow": 272_001, "idleTokens": 200_000, "nativeTokens": "codex"}
+        for limit, reserve in ((230_000, 42_001), (250_000, 27_201)):
+            policy = {"defaultIdleTokens": 300_000, "models": {self.astra: {**rule, "autoCompactTokenLimit": limit}}}
+            self.assertEqual(configs.compaction_overrides(policy), {self.astra: {"reserveTokens": reserve}})
+
+    def test_only_explicit_null_disables_the_idle_threshold(self) -> None:
+        rule: dict[str, object] = {"contextWindow": 272_000, "nativeTokens": "codex"}
+        policy = {"defaultIdleTokens": 300_000, "models": {self.astra: rule}}
+        with self.assertRaises(ValueError):
+            configs.compaction_overrides(policy)
+        rule["idleTokens"] = None
+        self.assertEqual(configs.compaction_overrides(policy), {self.astra: {"reserveTokens": 27_200}})
+        rule["nativeTokens"] = 272_000
+        with self.assertRaises(ValueError):
+            configs.compaction_overrides(policy)
+
+    def test_invalid_policy_fails_before_writing_settings(self) -> None:
+        rule = {"contextWindow": 272_000, "idleTokens": 200_000, "nativeTokens": "codex"}
+        for key, change in (("astra", {}), ("openai/*", {}), (self.astra, {"idleTokens": False}),
+                            (self.astra, {"idleTokens": 244_800}), (self.astra, {"nativeTokens": 272_000}),
+                            (self.astra, {"contextWindow": 2 ** 53}), (self.astra, {"idleTokens": 0}),
+                            (self.astra, {"autoCompactTokenLimit": 199_999}), (self.astra, {"idleTokens": 100.5})):
+            with self.subTest(key=key, change=change), self.assertRaises(ValueError):
+                configs.compaction_overrides({"defaultIdleTokens": 300_000, "models": {key: {**rule, **change}}})
+
+    def test_exact_reserves_only_and_clean_uninstall(self) -> None:
+        configs.apply_compaction(self.ctx)
+        self.assertEqual(json.loads(self.path.read_text()), {"compaction": {"modelOverrides": self.expected}})
+        configs.restore_compaction(self.ctx)
+        self.assertEqual(json.loads(self.path.read_text()), {})
+
+    def test_only_reserve_is_managed_even_after_user_edits(self) -> None:
+        before = {"enabled": False, "reserveTokens": 123, "keepRecentTokens": 987,
+                  "modelOverrides": {self.opus: {"keepRecentTokens": 4321}, self.astra: {"keepRecentTokens": 40},
+                                     "other/model": {"reserveTokens": 99}}}
+        self.path.write_text(json.dumps({"compaction": before}))
+        configs.apply_compaction(self.ctx)
+        installed = json.loads(self.path.read_text())["compaction"]
+        expected = deepcopy(before)
+        for key, override in self.expected.items():
+            expected["modelOverrides"].setdefault(key, {}).update(override)
+        self.assertEqual(installed, expected)
+        configs.apply_compaction(self.ctx)
+        self.assertEqual(json.loads(self.path.read_text())["compaction"], installed)
+        installed["modelOverrides"][self.astra]["keepRecentTokens"] = 41
+        installed["modelOverrides"][self.opus]["reserveTokens"] = 42
+        self.path.write_text(json.dumps({"compaction": installed}))
+        configs.restore_compaction(self.ctx)
+        before["modelOverrides"][self.astra]["keepRecentTokens"] = 41
+        before["modelOverrides"][self.opus]["reserveTokens"] = 42
+        self.assertEqual(json.loads(self.path.read_text())["compaction"], before)
+
+    def test_reinstall_releases_retired_models_without_losing_user_fields(self) -> None:
+        self.path.write_text(json.dumps({"compaction": {"modelOverrides": {self.astra: {"keepRecentTokens": 42}}}}))
+        configs.apply_compaction(self.ctx)
+        with patch.object(configs, "COMPACTION_OVERRIDES", {self.opus: self.expected[self.opus]}):
+            configs.apply_compaction(self.ctx)
+        remaining = json.loads(self.path.read_text())["compaction"]["modelOverrides"]
+        self.assertEqual(remaining, {self.opus: self.expected[self.opus], self.astra: {"keepRecentTokens": 42}})
+
+    def test_upgrade_from_claude_only_marker_restores_newly_managed_user_values(self) -> None:
+        # Old markers recorded every model, including user-owned entries the installer never managed.
+        previous = {self.opus: {"keepRecentTokens": 10}, self.astra: {"reserveTokens": 100}}
+        legacy = {**previous, self.opus: self.expected[self.opus]}
+        self.ctx.state.update(previous_compaction_present=True, previous_compaction_overrides=previous,
+                              installed_compaction_overrides=legacy)
+        current = {**legacy, self.astra: {"reserveTokens": 101, "keepRecentTokens": 42}}
+        self.path.write_text(json.dumps({"compaction": {"modelOverrides": current}}))
+        with self.assertRaisesRegex(ValueError, "reserveTokens"):
+            configs.apply_compaction(self.ctx)
+        self.ctx.force = True
+        configs.apply_compaction(self.ctx)
+        self.ctx.force = False
+        configs.apply_compaction(self.ctx)
+        installed = json.loads(self.path.read_text())["compaction"]["modelOverrides"]
+        self.assertEqual(installed[self.opus], {"keepRecentTokens": 10, "reserveTokens": 500_000})
+        self.assertEqual(installed[self.astra], {"keepRecentTokens": 42, "reserveTokens": 27_200})
+        configs.restore_compaction(self.ctx)
+        self.assertEqual(json.loads(self.path.read_text())["compaction"]["modelOverrides"],
+                         {**previous, self.astra: current[self.astra]})
+
+
 class HerdrModelsTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.repo_models = json.loads((ROOT / "pi/herdr-agents-models.json").read_text())
         self.unattended_models = json.loads((ROOT / "pi/herdr-agents-models.unattended.json").read_text())
         self.host_models = deepcopy(self.unattended_models)
+        self.host_models["agents"]["reviewer"] = ["user/two", "user/one"]
         self.host_models["agents"]["worker"] = "openai-codex/gpt-6.2-astra"
         self.host_models["tasks"]["coding"] = ["openai-codex/gpt-6.2-astra"]
 
@@ -147,9 +252,9 @@ class HerdrModelsTests(unittest.TestCase):
             config.parent.mkdir(parents=True)
             config.write_text(json.dumps({"models": {"default": "user/model"}, "other": True}))
             run_script("install.sh", home, "--skip-external", "--force")
-            self.assertEqual(json.loads(config.read_text())["models"], self.repo_models)
+            self.assertEqual(json.loads(config.read_text())["models"], expected_host_models(self.repo_models))
             run_script("install.sh", home, "--skip-external")
-            self.assertEqual(json.loads(config.read_text())["models"], self.repo_models)
+            self.assertEqual(json.loads(config.read_text())["models"], expected_host_models(self.repo_models))
             run_script("uninstall.sh", home, "--skip-external")
             self.assertEqual(json.loads(config.read_text()), {"models": {"default": "user/model"}, "other": True})
 
@@ -184,7 +289,7 @@ class HerdrModelsTests(unittest.TestCase):
             self.assertIn("herdr-agents-models.json", failed.stderr)
             self.assertEqual(json.loads(config.read_text())["models"]["agents"]["reviewer"], "user/edited")
             run_script("install.sh", home, "--skip-external", "--force")
-            self.assertEqual(json.loads(config.read_text())["models"], self.repo_models)
+            self.assertEqual(json.loads(config.read_text())["models"], expected_host_models(self.repo_models))
 
     def test_models_file_is_remembered_and_does_not_allow_hand_edits(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -193,15 +298,15 @@ class HerdrModelsTests(unittest.TestCase):
             source = home / "host models.json"
             source.write_text(json.dumps(self.host_models))
             run_script("install.sh", home, "--skip-external", "--profile", "unattended", "--models-file", str(source))
-            self.assertEqual(json.loads(config.read_text())["models"], self.host_models)
+            self.assertEqual(json.loads(config.read_text())["models"], expected_host_models(self.host_models))
             run_script("install.sh", home, "--skip-external")
-            self.assertEqual(json.loads(config.read_text())["models"], self.host_models)
+            self.assertEqual(json.loads(config.read_text())["models"], expected_host_models(self.host_models))
 
             updated = deepcopy(self.host_models)
             updated["agents"]["reviewer"] = "user/updated"
             source.write_text(json.dumps(updated))
             run_script("install.sh", home, "--skip-external")
-            self.assertEqual(json.loads(config.read_text())["models"], updated, "a bare install re-reads the file")
+            self.assertEqual(json.loads(config.read_text())["models"], expected_host_models(updated), "a bare install re-reads the file")
 
             edited = json.loads(config.read_text())
             edited["models"]["agents"]["reviewer"] = "user/edited"
@@ -214,7 +319,23 @@ class HerdrModelsTests(unittest.TestCase):
             refused = run_script("install.sh", home, "--skip-external", "--no-models-file", check=False)
             self.assertNotEqual(refused.returncode, 0, "clearing the override does not bypass edit detection")
             run_script("install.sh", home, "--skip-external", "--force")
-            self.assertEqual(json.loads(config.read_text())["models"], updated, "a refused clear keeps the remembered path")
+            self.assertEqual(json.loads(config.read_text())["models"], expected_host_models(updated), "a refused clear keeps the remembered path")
+
+    def test_a_role_fallback_array_is_written_as_the_hosts_ordered_list(self) -> None:
+        # weihung-basic-agent#6: the subagent host reads models.agents.<role> as an ordered comma-separated fallback list.
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            config = home / ".pi/agent/herdr-agents/config.json"
+            source = home / "host models.json"
+            fallback = deepcopy(self.host_models)
+            fallback["agents"]["scout"] = ["openai-codex/gpt-6.2-sol", "claude-bridge/claude-sonnet-5-5"]
+            source.write_text(json.dumps(fallback))
+            run_script("install.sh", home, "--skip-external", "--models-file", str(source))
+            written = json.loads(config.read_text())["models"]
+            self.assertEqual(written["agents"]["scout"], "openai-codex/gpt-6.2-sol, claude-bridge/claude-sonnet-5-5")
+            self.assertEqual(written["agents"]["worker"], self.host_models["agents"]["worker"], "a single ID stays as it is")
+            run_script("install.sh", home, "--skip-external")
+            self.assertEqual(json.loads(config.read_text())["models"], written, "a rerun does not read the joined list as a hand edit")
 
     def test_models_file_switch_clear_and_restore(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -232,22 +353,74 @@ class HerdrModelsTests(unittest.TestCase):
 
             run_script("install.sh", home, "--skip-external", "--profile", "unattended", "--force")
             run_script("install.sh", home, "--skip-external", "--models-file", str(first))
-            self.assertEqual(json.loads(config.read_text())["models"], self.host_models)
+            self.assertEqual(json.loads(config.read_text())["models"], expected_host_models(self.host_models))
             run_script("install.sh", home, "--skip-external", "--models-file", str(second))
-            self.assertEqual(json.loads(config.read_text())["models"], second_models)
+            self.assertEqual(json.loads(config.read_text())["models"], expected_host_models(second_models))
             second.unlink()
             failed = run_script("install.sh", home, "--skip-external", check=False)
             self.assertNotEqual(failed.returncode, 0, "missing remembered files must not fall back silently")
             self.assertIn(str(second), failed.stderr)
-            self.assertEqual(json.loads(config.read_text())["models"], second_models)
+            self.assertEqual(json.loads(config.read_text())["models"], expected_host_models(second_models))
             run_script("install.sh", home, "--skip-external", "--no-models-file")
             run_script("install.sh", home, "--skip-external")
-            self.assertEqual(json.loads(config.read_text())["models"], self.unattended_models)
+            self.assertEqual(json.loads(config.read_text())["models"], expected_host_models(self.unattended_models))
 
             run_script("install.sh", home, "--skip-external", "--models-file", str(first))
             first.unlink()
             run_script("uninstall.sh", home, "--skip-external")
             self.assertEqual(json.loads(config.read_text()), before)
+
+    def copy_checkout(self) -> Path:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        return shutil.copytree(ROOT, Path(directory.name).resolve() / "basic", symlinks=True,
+                               ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+
+    def test_shared_role_fallbacks_follow_the_remembered_profile(self) -> None:
+        root = self.copy_checkout()
+        home = root.parent / "home"
+        install = str(root / "scripts/install.sh")
+        source = root / "pi/herdr-agents-models.unattended.json"
+        models = self.unattended_models
+        models["agents"]["worker"] = ["user/two", "user/one"]
+        source.write_text(json.dumps(models))
+        run_script(install, home, "--skip-external", "--no-overlay", "--profile", "unattended")
+        config = home / ".pi/agent/herdr-agents/config.json"
+        self.assertEqual(json.loads(config.read_text())["models"], expected_host_models(models))
+        models["agents"]["worker"] = []
+        source.write_text(json.dumps(models))
+        rules = home / ".pi/agent/rules"
+        rules.unlink()
+        failed = run_script(install, home, "--skip-external", "--no-overlay", check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn(f"{source}: agents.worker", failed.stderr)
+        self.assertFalse(rules.is_symlink(), "preflight must stop before restoring links")
+
+    def test_shared_role_fallbacks_are_checked_before_install_writes(self) -> None:
+        cases = (
+            ("default", [], "must be a model ID or a nonempty array"),
+            ("unattended", ["user/one", "user/one"], "contains duplicate model IDs"),
+            ("default", ["user/one", "user/*"], "[1] must be an exact provider/model ID"),
+            ("unattended", ["user/one", None], "[1] must be an exact provider/model ID"),
+        )
+        for profile, candidates, message in cases:
+            with self.subTest(profile=profile, candidates=candidates):
+                root = self.copy_checkout()
+                home = root.parent / "home"
+                name = "herdr-agents-models.unattended.json" if profile == "unattended" else "herdr-agents-models.json"
+                source = root / "pi" / name
+                models = json.loads(source.read_text())
+                models["agents"]["worker"] = candidates
+                source.write_text(json.dumps(models))
+                args = ["--skip-external", "--no-overlay", "--profile", profile]
+                shell = run_script(str(root / "scripts/install.sh"), home, *args, check=False)
+                direct = subprocess.run([sys.executable, str(root / "scripts/pi-target.py"), "install", "--home", str(home), *args],
+                                        capture_output=True, text=True)
+                for failed in (shell, direct):
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertIn(f"{source}: agents.worker", failed.stderr)
+                    self.assertIn(message, failed.stderr)
+                self.assertFalse(home.exists())
 
     def test_invalid_models_file_stops_before_install_writes(self) -> None:
         cases = (
@@ -259,6 +432,9 @@ class HerdrModelsTests(unittest.TestCase):
             (json.dumps({**self.host_models, "agents": []}), "agents must be an object"),
             (json.dumps({**self.host_models, "agents": {"workr": "user/model"}}), "agents.workr is not a supported role"),
             (json.dumps({**self.host_models, "agents": {"worker": "user/one,user/two"}}), "agents.worker must be an exact provider/model ID"),
+            (json.dumps({**self.host_models, "agents": {"worker": []}}), "agents.worker must be a model ID or a nonempty array"),
+            (json.dumps({**self.host_models, "agents": {"worker": ["user/one", "user/*"]}}), "agents.worker[1] must be an exact provider/model ID"),
+            (json.dumps({**self.host_models, "agents": {"worker": ["user/one", "user/one"]}}), "agents.worker contains duplicate model IDs"),
             (json.dumps({**self.host_models, "tasks": {"coding": "user/model"}}), "tasks.coding must be a nonempty array"),
             (json.dumps({**self.host_models, "tasks": {"coding": []}}), "tasks.coding must be a nonempty array"),
             (json.dumps({**self.host_models, "tasks": {"coding": ["user/*"]}}), "tasks.coding[0] must be an exact provider/model ID"),
@@ -288,11 +464,11 @@ class HerdrModelsTests(unittest.TestCase):
             home = Path(directory)
             config = home / ".pi/agent/herdr-agents/config.json"
             run_script("install.sh", home, "--skip-external", "--profile", "unattended")
-            self.assertEqual(json.loads(config.read_text())["models"], unattended_models)
+            self.assertEqual(json.loads(config.read_text())["models"], expected_host_models(unattended_models))
             run_script("install.sh", home, "--skip-external")
-            self.assertEqual(json.loads(config.read_text())["models"], unattended_models, "a bare run keeps the profile")
+            self.assertEqual(json.loads(config.read_text())["models"], expected_host_models(unattended_models), "a bare run keeps the profile")
             run_script("install.sh", home, "--skip-external", "--profile", "default")
-            self.assertEqual(json.loads(config.read_text())["models"], self.repo_models)
+            self.assertEqual(json.loads(config.read_text())["models"], expected_host_models(self.repo_models))
 
 
 class RemovedModelProfileTests(unittest.TestCase):

@@ -7,17 +7,12 @@ import re
 from copy import deepcopy
 from pathlib import Path
 
-from .context import Context, ModelsOverride, State
+from .context import Context, ModelSource, State
 from .jsonfile import read_json, write_json
 from .managed import record_keys, remember_keys, restore_keys, restore_nested, restore_value
 from . import unattended
-from .paths import CLAUDE_BRIDGE_CONFIG, COMPUTER_USE_CONFIG, HERDR_MODELS, HERDR_MODELS_UNATTENDED, LENS_CONFIG, OPEN_TUI_CONFIG, RETIRED_ROLES_DIR, overlay_root
+from .paths import CLAUDE_BRIDGE_CONFIG, COMPUTER_USE_CONFIG, HERDR_MODELS, HERDR_MODELS_UNATTENDED, LENS_CONFIG, OPEN_TUI_CONFIG, RETIRED_ROLES_DIR, ROOT, overlay_root
 
-# pi's native compaction fires at contextWindow - reserveTokens: 500K for the 1M Opus and Sonnet, a
-# ceiling for a long running turn; idle-compaction.ts compacts at 300K between turns.
-OPUS_1M = "claude-bridge/claude-opus-5-5"
-SONNET_1M = "claude-bridge/claude-sonnet-5-5"
-COMPACTION_OVERRIDES = {OPUS_1M: {"reserveTokens": 500_000}, SONNET_1M: {"reserveTokens": 500_000}}
 UI_SETTINGS = {"theme": "catppuccin-mocha", "editorPaddingX": 1, "collapseChangelog": True}
 # pi 1.7.0 removed install telemetry and its setting; apply_ui gives back the `false` an earlier install wrote.
 RETIRED_UI_SETTINGS = ("enableInstallTelemetry",)
@@ -110,19 +105,16 @@ def retire_model_profile(ctx: Context) -> None:
         state.pop(key, None)
 
 
-def models_source(ctx: Context) -> Path:
-    return HERDR_MODELS_UNATTENDED if unattended.is_unattended(ctx.profile) else HERDR_MODELS
-
-
-def load_models_override(state: State, path: Path | None, clear: bool) -> ModelsOverride | None:
-    """Read and validate the host's chosen file before any install step writes to the home."""
-    if clear:
-        return None
-    if path is None:
-        if not (saved := state.get("herdr_models_file")):
-            return None
+def load_models(state: State, path: Path | None, clear: bool, profile: str | None) -> ModelSource:
+    """Validate the selected override or shared profile before any install step writes to the home."""
+    if not clear and path is None and (saved := state.get("herdr_models_file")):
         path = Path(saved)
-    path = path.expanduser().absolute()
+    is_override = path is not None
+    if path is None:
+        profile = profile or state.get("profile", unattended.DEFAULT)
+        path = HERDR_MODELS_UNATTENDED if unattended.is_unattended(profile) else HERDR_MODELS
+    else:
+        path = path.expanduser().absolute()
     if not path.is_file():
         raise ValueError(f"models file {path} does not exist or is not a regular file; "
                          "pass --models-file PATH to replace it or --no-models-file to clear it")
@@ -136,7 +128,13 @@ def load_models_override(state: State, path: Path | None, clear: bool) -> Models
     def require_model_id(value: object, key: str) -> None:
         # A model ID can contain slashes (for example an OpenRouter model) or a colon suffix.
         if not isinstance(value, str) or not re.fullmatch(r"[\w.-]+(?:/[^/,\s*?\[\]]+)+", value):
-            raise ValueError(f"models file {path}: {key} must be an exact provider/model ID (no comma lists)")
+            raise ValueError(f"models file {path}: {key} must be an exact provider/model ID (list fallbacks as a JSON array)")
+
+    def require_candidates(candidates: list, key: str) -> None:
+        for index, model in enumerate(candidates):
+            require_model_id(model, f"{key}[{index}]")
+        if len(set(candidates)) != len(candidates):
+            raise ValueError(f"models file {path}: {key} contains duplicate model IDs")
 
     if not isinstance(models, dict) or models.keys() != {"default", "agents", "tasks"}:
         raise ValueError(f"models file {path} must be a JSON object with exactly these keys: default, agents, tasks")
@@ -145,42 +143,53 @@ def load_models_override(state: State, path: Path | None, clear: bool) -> Models
         if not isinstance(models[key], dict):
             raise ValueError(f"models file {path}: {key} must be an object")
     # The shared models tests require the default and unattended files to list the same roles and tasks.
-    shared = read_json(HERDR_MODELS_UNATTENDED)
+    shared = read_json(HERDR_MODELS_UNATTENDED) if is_override else None
     for role, model in models["agents"].items():
-        if role not in shared["agents"]:
+        if shared is not None and role not in shared["agents"]:
             raise ValueError(f"models file {path}: agents.{role} is not a supported role")
-        require_model_id(model, f"agents.{role}")
+        if isinstance(model, list):
+            if not model:
+                raise ValueError(f"models file {path}: agents.{role} must be a model ID or a nonempty array")
+            require_candidates(model, f"agents.{role}")
+        else:
+            require_model_id(model, f"agents.{role}")
     for task, candidates in models["tasks"].items():
-        if task not in shared["tasks"]:
+        if shared is not None and task not in shared["tasks"]:
             raise ValueError(f"models file {path}: tasks.{task} is not a supported task category")
         if not isinstance(candidates, list) or not candidates:
             raise ValueError(f"models file {path}: tasks.{task} must be a nonempty array")
-        for index, model in enumerate(candidates):
-            require_model_id(model, f"tasks.{task}[{index}]")
-        if len(set(candidates)) != len(candidates):
-            raise ValueError(f"models file {path}: tasks.{task} contains duplicate model IDs")
-    return ModelsOverride(path, models)
+        require_candidates(candidates, f"tasks.{task}")
+    return ModelSource(path, models, is_override)
+
+
+def host_models(models: dict) -> dict:
+    """The models object as the subagent host reads it: a role's fallback array becomes its ordered comma-separated list."""
+    written = deepcopy(models)
+    written["agents"] = {role: ", ".join(model) if isinstance(model, list) else model
+                         for role, model in models.get("agents", {}).items()}
+    return written
 
 
 def apply_herdr_models(ctx: Context) -> None:
     """Write the host override or profile's shared models; a hand edit since the last install stops the run."""
+    source = ctx.model_source
+    if source is None:
+        raise ValueError("missing validated model source")
     retire_model_profile(ctx)
     state = ctx.state
     config = read_json(ctx.herdr_config_path)
-    override = ctx.models_override
-    source = override.path if override else models_source(ctx)
-    desired = override.models if override else read_json(source)
+    desired = host_models(source.models)
     current = config.get("models")
     edited = current not in (None, desired, state.get("installed_herdr_models"))
     if edited and not ctx.force:
-        raise ValueError(f"{ctx.herdr_config_path} `models` differs from {source}; move the change into the "
+        raise ValueError(f"{ctx.herdr_config_path} `models` differs from {source.path}; move the change into the "
                          "source file, or rerun with --force to replace it")
     state.setdefault("previous_herdr_models", deepcopy(current))
     config["models"] = desired
     write_json(ctx.herdr_config_path, config)
     state["installed_herdr_models"] = deepcopy(desired)
-    if override:
-        state["herdr_models_file"] = str(override.path)
+    if source.is_override:
+        state["herdr_models_file"] = str(source.path)
     else:
         state.pop("herdr_models_file", None)
 
@@ -572,15 +581,94 @@ def restore_claude_bridge(ctx: Context) -> None:
         path.unlink()
 
 
+def compaction_overrides(policy: dict) -> dict[str, dict[str, int]]:
+    """Convert the shared idle/native policy to pi's per-model reserves."""
+    def tokens(value: object, name: str) -> int:
+        if type(value) is not int or not 0 < value < 2 ** 53:
+            raise ValueError(f"pi/compaction.json: {name} must be a positive safe integer")
+        return value
+
+    if not isinstance(policy, dict) or not isinstance(policy.get("models"), dict) or not policy["models"]:
+        raise ValueError("pi/compaction.json: expected a nonempty models object")
+    tokens(policy.get("defaultIdleTokens"), "defaultIdleTokens")
+    overrides = {}
+    for key, rule in policy["models"].items():
+        if not re.fullmatch(r"[\w.-]+(?:/[^/,\s*?\[\]]+)+", key) or not isinstance(rule, dict):
+            raise ValueError(f"pi/compaction.json: expected an exact provider/model and settings object for {key}")
+        window = tokens(rule.get("contextWindow"), f"{key}.contextWindow")
+        if rule.get("nativeTokens") == "codex":
+            # Codex ModelInfo::auto_compact_token_limit uses the full window, not the usable input budget.
+            limit = tokens(rule.get("autoCompactTokenLimit", window), f"{key}.autoCompactTokenLimit")
+            native = min(window * 9 // 10, limit)
+        else:
+            native = tokens(rule.get("nativeTokens"), f"{key}.nativeTokens")
+        if not 0 < native < window:
+            raise ValueError(f"pi/compaction.json: {key} requires 0 < native threshold < contextWindow")
+        if "idleTokens" not in rule:
+            raise ValueError(f"pi/compaction.json: {key} requires idleTokens (null disables idle compaction)")
+        idle = rule["idleTokens"]
+        if idle is not None and tokens(idle, f"{key}.idleTokens") >= native:
+            raise ValueError(f"pi/compaction.json: {key} requires idleTokens < native threshold")
+        overrides[key] = {"reserveTokens": window - native}
+    return overrides
+
+
+COMPACTION_OVERRIDES = compaction_overrides(read_json(ROOT / "pi/compaction.json"))
+
+
+def _installed_reserves(state: State, overrides: dict) -> dict[str, int]:
+    """Read the owned reserves and recover user fields hidden by the old whole-model installer."""
+    if "installed_compaction_reserves" in state:
+        return state["installed_compaction_reserves"]
+    # Older markers saved the entire map but replaced only these two entries, including any user fields.
+    legacy = state.get("installed_compaction_overrides", {})
+    previous = state.get("previous_compaction_overrides") or {}
+    reserves = {}
+    for key in ("claude-bridge/claude-opus-5-5", "claude-bridge/claude-sonnet-5-5"):
+        if "reserveTokens" in legacy.get(key, {}):
+            reserves[key] = legacy[key]["reserveTokens"]
+            if overrides.get(key) == legacy[key]:
+                overrides[key] = {**(previous.get(key) or {}), **legacy[key]}
+    return reserves
+
+
+def _restore_reserve(overrides: dict, key: str, reserve: int, prior: dict | None) -> None:
+    entry = overrides.get(key)
+    if not isinstance(entry, dict) or entry.get("reserveTokens") != reserve:
+        return
+    restore_value(entry, "reserveTokens", reserve, (prior or {}).get("reserveTokens"))
+    if not entry and prior is None:
+        del overrides[key]
+
+
 def apply_compaction(ctx: Context) -> None:
     state = ctx.state
     settings = read_json(ctx.settings_path)
     state.setdefault("previous_compaction_present", "compaction" in settings)
     compaction = settings.setdefault("compaction", {})
-    state.setdefault("previous_compaction_overrides", deepcopy(compaction.get("modelOverrides")))
-    compaction["modelOverrides"] = {**(compaction.get("modelOverrides") or {}), **deepcopy(COMPACTION_OVERRIDES)}
+    before = state.get("previous_compaction_overrides", compaction.get("modelOverrides"))
+    state.setdefault("previous_compaction_overrides_present", before is not None)
+    overrides = compaction.setdefault("modelOverrides", {})
+    if not isinstance(overrides, dict):
+        raise ValueError(f"{ctx.settings_path} compaction.modelOverrides must be an object")
+    installed = _installed_reserves(state, overrides)
+    previous = state.get("previous_compaction_overrides") or {}
+    for key in installed.keys() - COMPACTION_OVERRIDES.keys():
+        _restore_reserve(overrides, key, installed[key], previous.get(key))
+    originals = {}
+    for key, rule in COMPACTION_OVERRIDES.items():
+        originals[key] = previous.get(key) if key in installed else deepcopy(overrides.get(key))
+        entry = overrides.setdefault(key, {})
+        if not isinstance(entry, dict):
+            raise ValueError(f"{ctx.settings_path} compaction.modelOverrides[{key}] must be an object")
+        if entry.get("reserveTokens") not in (None, rule["reserveTokens"], installed.get(key)) and not ctx.force:
+            raise ValueError(f"{ctx.settings_path} {key} reserveTokens differs from pi/compaction.json; "
+                             "rerun with --force to replace it")
+        entry.update(rule)
     write_json(ctx.settings_path, settings)
-    state["installed_compaction_overrides"] = deepcopy(compaction["modelOverrides"])
+    state["previous_compaction_overrides"] = originals
+    state["installed_compaction_reserves"] = {key: rule["reserveTokens"] for key, rule in COMPACTION_OVERRIDES.items()}
+    state.pop("installed_compaction_overrides", None)
 
 
 def restore_compaction(ctx: Context) -> None:
@@ -589,8 +677,17 @@ def restore_compaction(ctx: Context) -> None:
     compaction = settings.get("compaction")
     if not isinstance(compaction, dict):
         return
-    restore_nested(compaction, "modelOverrides", state.get("installed_compaction_overrides"),
-                   state.get("previous_compaction_overrides"), tuple(COMPACTION_OVERRIDES))
+    overrides = compaction.get("modelOverrides")
+    if not isinstance(overrides, dict):
+        return
+    previous = state.get("previous_compaction_overrides") or {}
+    installed = _installed_reserves(state, overrides)
+    if not installed:
+        return
+    for key, reserve in installed.items():
+        _restore_reserve(overrides, key, reserve, previous.get(key))
+    if not overrides and not state.get("previous_compaction_overrides_present", state.get("previous_compaction_overrides") is not None):
+        compaction.pop("modelOverrides")
     if not compaction and not state.get("previous_compaction_present", True):
         settings.pop("compaction")
     write_json(ctx.settings_path, settings)

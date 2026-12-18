@@ -11,6 +11,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from pi_root import external, packages, resources, steps
+from pi_root.context import Context
 from support.pi import ROOT, fake_npm_install, path_without_agy, run_script
 from support.statechart import make_pin
 
@@ -18,13 +19,255 @@ from support.statechart import make_pin
 os.environ["PATH"] = path_without_agy()
 
 
-ANCHORLOOP_SOURCE = "npm:pi-anchorloop@3.13.0"
+JEV_FORK = "git:github.com/wayne930242/pi-jev-compaction@1ad92f6850d4601cdce36bd5a0c0bd8734a7e2f7"
+JEV_ORIGINAL = {"source": "npm:pi-jev-compaction@1.0.0", "extensions": []}
+JEV_SCOPED = "npm:@lienat/pi-jev-compaction@0.1.3"
+ANCHORLOOP_SOURCE = "npm:pi-anchorloop@3.17.0"
 ANCHORLOOP_ENTRY = {"source": ANCHORLOOP_SOURCE, "extensions": ["-pi/ttsr.ts"]}
 
 
 def anchorloop_entries(installed: list[packages.Package]) -> list[packages.Package]:
     return [item for item in installed if packages.package_source(item).rsplit("/", 1)[-1].split("@", 1)[0]
             in {"aaaav", "anchorloop", "npm:pi-aaaav", "npm:pi-anchorloop"}]
+
+
+def pi_settings_write(ctx: Context, args: list[str]) -> list[packages.Package]:
+    """Apply pi's first-match update with filter retention and report active compaction extensions."""
+    data = json.loads(ctx.settings_path.read_text())
+    entries = data.setdefault("packages", [])
+    source = args[2]
+    identity = packages.package_id(source, ctx.agent_dir)
+    if args[1] == "remove":
+        entries[:] = [p for p in entries if packages.package_id(p, ctx.agent_dir) != identity]
+    else:
+        for i, entry in enumerate(entries):
+            if packages.package_id(entry, ctx.agent_dir) == identity:
+                entries[i] = {**entry, "source": source} if isinstance(entry, dict) else source
+                break
+        else:
+            entries.append(source)
+    ctx.settings_path.write_text(json.dumps(data))
+    return [p for p in entries if "pi-jev-compaction" in packages.package_source(p)
+            and not (isinstance(p, dict) and p.get("extensions") == [])]
+
+
+class MonitorSwitchTests(unittest.TestCase):
+    upstream = "npm:pi-loop-monitor@0.2.8"
+    replacement = "npm:pi-todo-monitor@0.2.0"
+    user_package = {"source": "npm:pi-loop-monitor-extra@1.0.0", "extensions": ["mine.ts"]}
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name)
+        self.agent = self.home / ".pi/agent"
+        self.agent.mkdir(parents=True)
+        self.settings = self.agent / "settings.json"
+        self.marker = self.agent / ".weihung-agent-root.json"
+
+    def monitors(self) -> list[packages.Package]:
+        current = json.loads(self.settings.read_text()).get("packages", [])
+        return [item for item in current if packages.package_id(item, self.agent) in
+                {"npm:pi-loop-monitor", "npm:pi-todo-monitor"}]
+
+    def test_fresh_install_and_reinstall_load_only_the_fork(self) -> None:
+        run_script("install.sh", self.home, "--skip-external", "--no-overlay")
+        self.assertEqual(self.monitors(), [self.replacement])
+        first = self.settings.read_bytes()
+        run_script("install.sh", self.home, "--skip-external", "--no-overlay")
+        self.assertEqual(self.settings.read_bytes(), first)
+
+    def test_upgrade_replaces_managed_pins_and_uninstall_restores_the_original_filters(self) -> None:
+        self.assert_managed_upgrade(self.upstream, "npm:pi-todo-ledger@0.20.0", "npm:pi-anchorloop@3.15.1")
+
+    def test_upgrade_from_the_previous_fork_and_ledger_keeps_anchorloop(self) -> None:
+        self.assert_managed_upgrade("npm:pi-todo-monitor@0.1.0", "npm:pi-todo-ledger@0.21.0", ANCHORLOOP_SOURCE)
+
+    def assert_managed_upgrade(self, monitor: str, ledger: str, anchor: str) -> None:
+        original = {"source": "npm:pi-loop-monitor", "extensions": ["mine.ts"]}
+        self.marker.write_text(json.dumps({"previous_packages": [original], "retired_packages": [], "anchorloop": anchor}))
+        self.settings.write_text(json.dumps({"packages": [monitor, ledger, {"source": anchor, "extensions": ["-pi/ttsr.ts"]}]}))
+        for _ in range(2):
+            run_script("install.sh", self.home, "--skip-external", "--no-overlay")
+            installed = json.loads(self.settings.read_text())["packages"]
+            self.assertEqual(self.monitors(), [self.replacement])
+            self.assertEqual(anchorloop_entries(installed), [ANCHORLOOP_ENTRY])
+            self.assertEqual([p for p in installed if packages.package_id(p, self.agent) == "npm:pi-todo-ledger"],
+                             ["npm:pi-todo-ledger@0.22.0"])
+        run_script("uninstall.sh", self.home, "--skip-external")
+        self.assertEqual(json.loads(self.settings.read_text())["packages"], [original])
+
+    def test_upgrade_collapses_conflicting_specs_and_restores_only_the_user_spec(self) -> None:
+        prior = {"source": "npm:pi-loop-monitor", "extensions": ["custom.ts"]}
+        self.marker.write_text(json.dumps({"previous_packages": [self.user_package, prior], "retired_packages": []}))
+        self.settings.write_text(json.dumps({"packages": [self.user_package, self.upstream, prior,
+                                                         "npm:pi-todo-monitor", "npm:pi-todo-monitor@0.0.1"]}))
+        run_script("install.sh", self.home, "--skip-external", "--no-overlay")
+        self.assertEqual(self.monitors(), [self.replacement])
+        self.assertIn(self.user_package, json.loads(self.settings.read_text())["packages"])
+        run_script("uninstall.sh", self.home, "--skip-external")
+        self.assertEqual(json.loads(self.settings.read_text())["packages"], [self.user_package, prior])
+
+    def test_uninstall_after_failed_upgrade_removes_the_old_managed_pin(self) -> None:
+        for skip_external in (False, True):
+            for retired in ([], [self.upstream]):
+                with self.subTest(skip_external=skip_external, retired=retired):
+                    ctx = Context(self.home, {"previous_packages": [], "retired_packages": retired,
+                                              "integration_installed": False})
+                    self.settings.write_text(json.dumps({"packages": [self.upstream, self.user_package]}))
+                    packages.plan(ctx)
+                    ctx.save()
+                    with mock.patch.object(external, "run", side_effect=OSError("fork unavailable")), \
+                            self.assertRaisesRegex(OSError, "fork unavailable"):
+                        packages.install_pins(ctx, [self.replacement])
+                    self.assertEqual(self.monitors(), [self.upstream])
+                    # Uninstall reads the saved marker, not the failed install's in-memory state.
+                    with mock.patch.object(external, "run") as run:
+                        packages.restore(Context(self.home, json.loads(self.marker.read_text()), skip_external))
+                    self.assertEqual(json.loads(self.settings.read_text())["packages"], [self.user_package])
+                    if skip_external:
+                        run.assert_not_called()
+                    else:
+                        run.assert_called_once_with(["pi", "remove", self.upstream], self.home)
+
+    def test_uninstall_after_a_fork_pin_bump_still_removes_the_earlier_managed_pin(self) -> None:
+        prefix, patch = self.replacement.rsplit(".", 1)
+        bumped = f"{prefix}.{int(patch) + 1}"
+        pins = [bumped if p == self.replacement else p for p in packages.PACKAGES]
+        with mock.patch.object(packages, "MONITOR_PACKAGE", bumped), mock.patch.object(packages, "PACKAGES", pins):
+            for skip_external in (False, True):
+                for previous in ([], [self.replacement]):
+                    with self.subTest(skip_external=skip_external, previous=previous):
+                        self.settings.write_text(json.dumps({"packages": [self.replacement]}))
+                        ctx = Context(self.home, {"previous_packages": previous, "retired_packages": [],
+                                                  "integration_installed": False}, skip_external)
+                        with mock.patch.object(external, "run") as run:
+                            packages.restore(ctx)
+                        self.assertEqual(self.monitors(), previous)
+                        if previous or skip_external:
+                            run.assert_not_called()
+                        else:
+                            run.assert_called_once_with(["pi", "remove", bumped], self.home)
+
+    def test_uninstall_preserves_the_users_upstream_spec_and_filters(self) -> None:
+        custom = {"source": "npm:pi-loop-monitor@0.2.7", "extensions": ["mine.ts"]}
+        for previous, active, expected in (([self.upstream], [self.upstream], self.upstream),
+                                           ([custom], [self.upstream], custom), ([], [custom], custom),
+                                           ([], [self.upstream, custom], custom)):
+            with self.subTest(previous=previous, active=active):
+                self.settings.write_text(json.dumps({"packages": active}))
+                ctx = Context(self.home, {"previous_packages": previous, "integration_installed": False})
+                with mock.patch.object(external, "run") as run:
+                    packages.restore(ctx)
+                self.assertEqual(self.monitors(), [expected])
+                run.assert_not_called()
+
+    def test_uninstall_restores_a_custom_retired_monitor_even_without_a_previous_entry(self) -> None:
+        custom = {"source": self.upstream, "extensions": ["mine.ts"]}
+        ctx = Context(self.home, {"previous_packages": [], "retired_packages": [custom]}, skip_external=True)
+        self.settings.write_text(json.dumps({"packages": [self.replacement]}))
+        packages.restore(ctx)
+        self.assertEqual(self.monitors(), [custom])
+
+    def test_failed_switch_from_both_names_keeps_only_the_users_monitor_or_the_old_pin(self) -> None:
+        old = {"source": "npm:pi-loop-monitor", "extensions": ["old.ts"]}
+        fork = {"source": "npm:pi-todo-monitor@0.0.1", "extensions": ["fork.ts"]}
+        for previous, drop, keep in (([], [self.replacement], self.upstream),
+                                     ([old], [self.upstream, self.replacement], old),
+                                     ([fork], [self.upstream], fork), ([], [self.upstream], fork)):
+            with self.subTest(previous=previous, keep=keep):
+                ctx = Context(self.home, {"previous_packages": previous, "retired_packages": []})
+                self.settings.write_text(json.dumps({"packages": [*drop, self.user_package, keep]}))
+                packages.plan(ctx)
+
+                def fail(args: list[str], home: Path) -> None:
+                    self.assertEqual(args, ["pi", "install", self.replacement])
+                    self.assertEqual(self.monitors(), [self.replacement])
+                    raise OSError("fork unavailable")
+
+                with mock.patch.object(external, "run", fail), self.assertRaisesRegex(OSError, "fork unavailable"):
+                    packages.install_pins(ctx, [self.replacement])
+                self.assertEqual(json.loads(self.settings.read_text())["packages"], [self.user_package, keep])
+                ctx.skip_external = True
+                packages.restore(ctx)
+                self.assertEqual(self.monitors(), [] if keep == self.upstream else [keep])
+
+    def test_conflicting_edits_after_install_require_a_choice(self) -> None:
+        original = json.dumps({"packages": [{"source": self.upstream, "extensions": []},
+                                            {"source": self.replacement, "extensions": ["mine.ts"]}]})
+        self.settings.write_text(original)
+        with self.assertRaisesRegex(ValueError, "pi-loop-monitor.*pi-todo-monitor"):
+            packages.plan(Context(self.home, {"previous_packages": []}))
+        self.assertEqual(self.settings.read_text(), original)
+
+    def test_conflicting_user_monitors_stop_before_the_first_install(self) -> None:
+        original = json.dumps({"packages": [{"source": self.upstream, "extensions": ["old.ts"]}, self.replacement]})
+        self.settings.write_text(original)
+        with self.assertRaisesRegex(ValueError, "pi-loop-monitor.*pi-todo-monitor"):
+            packages.plan(Context(self.home, {}, first_install=True))
+        self.assertEqual(self.settings.read_text(), original)
+        self.assertFalse(self.marker.exists())
+
+    def test_restore_rejects_a_marker_with_both_user_monitors_before_making_changes(self) -> None:
+        ctx = Context(self.home, {"previous_packages": [self.upstream, {"source": self.replacement}]})
+        installed = json.dumps({"packages": [self.replacement]})
+        self.settings.write_text(installed)
+        with mock.patch.object(external, "run") as run, self.assertRaisesRegex(ValueError, "pi-loop-monitor.*pi-todo-monitor"):
+            packages.restore(ctx)
+        self.assertEqual(self.settings.read_text(), installed)
+        run.assert_not_called()
+
+    def test_external_switch_is_exclusive_even_if_install_fails_and_is_retried(self) -> None:
+        old = {"source": self.upstream, "extensions": ["user.ts"]}
+        original = {"packages": [self.user_package, old], "enabledModels": ["user/model"]}
+        self.settings.write_text(json.dumps(original))
+        loops = self.home / ".pi/loops/loops-example.json"
+        loops.parent.mkdir()
+        loops.write_text('{"loops":[{"id":"1"}]}')
+        (self.agent / "npm").mkdir()
+        (self.agent / "npm/package.json").write_text(json.dumps({"dependencies": {"pi-loop-monitor": "0.2.8"}}))
+        removed: list[str] = []
+        fail = True
+
+        def run(args: list[str], home: Path) -> None:
+            self.assertEqual(home, self.home)
+            if args[:2] == ["pi", "install"]:
+                self.assertLessEqual(len(pi_settings_write(ctx, args)), 1, args)
+                self.assertEqual(self.monitors(), [self.replacement], args)
+                if args[2] == self.replacement and fail:
+                    # A running pi session can save unrelated preferences while the download runs.
+                    current = json.loads(self.settings.read_text())
+                    current["defaultModel"] = "other"
+                    current["packages"].append("npm:user-added")
+                    self.settings.write_text(json.dumps(current))
+                    raise OSError("monitor install failed")
+            if args[:2] == ["npm", "uninstall"]:
+                self.assertEqual(self.monitors(), [self.replacement])
+                removed.append(args[2])
+
+        ctx = Context(self.home, {"previous_packages": [self.user_package], "retired_packages": [],
+                                  "playwriter_preinstalled": True, "agent_desktop_preinstalled": True})
+        with mock.patch.object(external, "run", run), mock.patch.object(external, "require"), \
+                mock.patch.object(external, "capture", return_value=""), mock.patch.object(resources, "install_ported_resources"):
+            packages.plan(ctx)
+            with self.assertRaisesRegex(OSError, "monitor install failed"):
+                packages.apply(ctx)
+            self.assertEqual(self.monitors(), [old])
+            self.assertEqual(json.loads(self.settings.read_text()), {
+                **original, "packages": [self.user_package, old, JEV_ORIGINAL, "npm:user-added"], "defaultModel": "other",
+            })
+            self.assertEqual(removed, [])
+            fail = False
+            packages.plan(ctx)
+            packages.apply(ctx)
+        self.assertEqual(removed, ["pi-loop-monitor"])
+        self.assertEqual(self.monitors(), [self.replacement])
+        self.assertIn(self.user_package, json.loads(self.settings.read_text())["packages"])
+        self.assertEqual(json.loads(self.settings.read_text())["enabledModels"], original["enabledModels"])
+        self.assertEqual(loops.read_text(), '{"loops":[{"id":"1"}]}')
+        ctx.skip_external = True
+        packages.restore(ctx)
+        self.assertEqual(self.monitors(), [], "an old managed pin does not become a user package")
 
 
 class PackageTests(unittest.TestCase):
@@ -42,6 +285,180 @@ class PackageTests(unittest.TestCase):
             self.assertIn(str(ROOT), installed)
             manifest = json.loads((ROOT / "package.json").read_text())
             self.assertIn("./pi/extensions/ttsr.ts", manifest["pi"]["extensions"])
+
+    def test_install_enables_only_the_jev_fork_across_upgrades(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            agent = home / ".pi/agent"
+            settings = agent / "settings.json"
+            run_script("install.sh", home, "--skip-external")
+            fresh = json.loads(settings.read_text())
+            entries = [entry for entry in fresh["packages"] if packages.package_id(entry, agent) == "npm:pi-jev-compaction"]
+            self.assertEqual(len(entries), 1)
+            source = packages.package_source(entries[0])
+            self.assertEqual(entries[0], {"source": source, "extensions": []})
+            adapter = JEV_FORK
+            self.assertEqual([entry for entry in fresh["packages"] if "pi-jev-compaction" in packages.package_source(entry)],
+                             [entries[0], adapter])
+            self.assertTrue(any(isinstance(entry, str) and entry.startswith("npm:pi-jev-picks@") for entry in fresh["packages"]))
+
+            custom = {"source": "npm:mine@1.0.0", "extensions": ["tools.ts"]}
+            fresh["packages"][:0] = [custom, "npm:@lienat/pi-jev-compaction-extra", "git:github.com/wayne930242/pi-jev-compaction-extra"]
+            old = [source if entry == entries[0] else entry for entry in fresh["packages"] if entry != adapter]
+            repo = adapter.split("@")[0]
+            old.extend(["npm:@lienat/pi-jev-compaction@0.1.3", repo, {"source": repo + "@old"}])
+            settings.write_text(json.dumps({**fresh, "packages": old}))
+            for stage in ("upgrade", "reinstall"):
+                with self.subTest(stage=stage):
+                    run_script("install.sh", home, "--skip-external")
+                    self.assertEqual(json.loads(settings.read_text())["packages"], fresh["packages"])
+
+    def test_skip_external_replaces_git_aliases_without_touching_other_repos(self) -> None:
+        repo = "wayne930242/pi-jev-compaction"
+        aliases = [f"https://github.com/{repo}", f"git:github.com/{repo}.git@old",
+                   {"source": f"git:git@github.com:{repo}.git@old"}, f"ssh://git@github.com/{repo}.git@old",
+                   f"git:https://github.com/{repo}.git#old", f"git:github:{repo}@old", f"git:{repo}",
+                   f"git:github.com:{repo}.git@old", f"ssh://git@github.com:{repo}.git", f"git://github.com/{repo}.git",
+                   f"git:HTTPS://github.com/{repo}.git@old", "https://github.com/wayne930242/./pi-jev-compaction.git@old",
+                   f"https://github.com/other/%2E%2e/{repo}.git@old", f"git:github.com/other/../{repo}@old"]
+        other = [f"https://git.example.org/{repo}.git", "git:github.com/another/pi-jev-compaction",
+                 {"source": f"https://github.com/{repo}-extra.git", "extensions": []}, f"./{repo}",
+                 # Pi's isLocalPath runs first and only recognizes lowercase protocol prefixes.
+                 f"HTTPS://github.com/{repo}.git@old", "https://github.com/wayne930242//pi-jev-compaction.git@old"]
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            settings = home / ".pi/agent/settings.json"
+            settings.parent.mkdir(parents=True)
+            settings.write_text(json.dumps({"packages": [*aliases, *other, JEV_FORK]}))
+            run_script("install.sh", home, "--skip-external", "--no-overlay")
+            entries = json.loads(settings.read_text())["packages"]
+            self.assertEqual([p for p in entries if "pi-jev-compaction" in packages.package_source(p)],
+                             [*other, JEV_ORIGINAL, JEV_FORK])
+
+    def test_uninstall_restores_the_first_git_alias_and_its_checkout_once(self) -> None:
+        first = {"source": "https://github.com/wayne930242/pi-jev-compaction.git@first", "extensions": []}
+        prior = [first, "git:github.com/wayne930242/pi-jev-compaction@shadowed"]
+        with tempfile.TemporaryDirectory() as directory:
+            ctx = Context(Path(directory), {"integration_installed": False})
+            ctx.agent_dir.mkdir(parents=True)
+            ctx.settings_path.write_text(json.dumps({"packages": prior}))
+            packages.plan(ctx)
+            ctx.settings_path.write_text(json.dumps({"packages": [JEV_FORK]}))
+            with mock.patch.object(external, "run") as run:
+                packages.restore(ctx)
+            run.assert_called_once_with(["pi", "install", first["source"]], ctx.home)
+            self.assertEqual(json.loads(ctx.settings_path.read_text())["packages"], [first])
+
+    def test_interruption_before_fork_hides_stale_checkout_and_restores_effective_source(self) -> None:
+        filtered = {"source": JEV_FORK, "extensions": []}
+        old = "git:github.com/wayne930242/pi-jev-compaction@old"
+        for prior in ([filtered], [filtered, old], [old, JEV_FORK]):
+            with self.subTest(prior=prior), tempfile.TemporaryDirectory() as directory:
+                ctx = Context(Path(directory), {"profile": "unattended"}, profile="unattended")
+                ctx.agent_dir.mkdir(parents=True)
+                ctx.settings_path.write_text(json.dumps({"packages": prior}))
+                packages.plan(ctx)
+
+                def stop_before_pin(args: list[str], home: Path) -> None:
+                    if args[:2] == ["pi", "install"]:
+                        raise OSError("before fork")
+
+                with mock.patch.object(external, "run", stop_before_pin), mock.patch.object(external, "require"), \
+                        mock.patch.object(external, "capture", return_value=""), self.assertRaisesRegex(OSError, "before fork"):
+                    packages.apply(ctx)
+                interrupted = json.loads(ctx.settings_path.read_text())["packages"]
+                self.assertEqual(interrupted, [JEV_ORIGINAL])
+                with mock.patch.object(external, "run") as run:
+                    packages.restore(ctx)
+                self.assertEqual(json.loads(ctx.settings_path.read_text()).get("packages", []), [prior[0]])
+                installs = [call.args[0][2] for call in run.call_args_list if call.args[0][:2] == ["pi", "install"]]
+                self.assertEqual(installs, [packages.package_source(prior[0])])
+
+    def test_interrupted_external_install_never_enables_two_jev_extensions(self) -> None:
+        original = JEV_ORIGINAL["source"]
+        picks = "npm:pi-jev-picks@0.2.0"
+        for stage, prior in [("fresh", []), ("upgrade", [original, picks]),
+                             ("scoped", [JEV_ORIGINAL, JEV_SCOPED]), ("retry", [JEV_ORIGINAL, JEV_FORK]),
+                             ("duplicates", [original, JEV_FORK, JEV_FORK, JEV_SCOPED]),
+                             ("alias", [{"source": "npm:pi-jev-compaction@old"},
+                                        {"source": "https://github.com/wayne930242/pi-jev-compaction.git@old", "extensions": []}])]:
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
+                ctx = Context(Path(directory), {"profile": "unattended", "retired_packages": []}, profile="unattended")
+                ctx.agent_dir.mkdir(parents=True)
+                settings = ctx.settings_path
+                settings.write_text(json.dumps({"packages": prior}))
+                packages.plan(ctx)
+                snapshots = []
+                installed = []
+
+                def write_like_pi(args: list[str], home: Path) -> None:
+                    if args[0] != "pi":
+                        return
+                    if JEV_FORK in installed:
+                        raise OSError("interrupted after fork")
+                    if args[1] == "install":
+                        installed.append(args[2])
+                    snapshots.append(pi_settings_write(ctx, args))
+
+                with mock.patch.object(external, "run", write_like_pi), mock.patch.object(external, "require"), \
+                        mock.patch.object(external, "capture", return_value=""), self.assertRaisesRegex(OSError, "after fork"):
+                    packages.apply(ctx)
+                self.assertIn(original, installed)
+                self.assertTrue(all(len(active) <= 1 for active in snapshots), snapshots)
+                self.assertEqual(snapshots[-1], [JEV_FORK])
+                remaining = json.loads(settings.read_text())["packages"]
+                self.assertIn(JEV_ORIGINAL, remaining)
+                if picks in prior:
+                    self.assertIn(picks, remaining)
+
+    def test_interrupted_restore_keeps_jev_disabled_until_the_prior_filters_are_written(self) -> None:
+        old = "git:github.com/wayne930242/pi-jev-compaction@old"
+        for disabled, stop in ((old, JEV_SCOPED), (JEV_SCOPED, JEV_SCOPED), (old, old)):
+            prior = [{"source": p, "extensions": []} if p == disabled else p for p in (old, JEV_SCOPED, "npm:pi-lens")]
+            with self.subTest(disabled=disabled, stop=stop), tempfile.TemporaryDirectory() as directory:
+                ctx = Context(Path(directory), {"profile": "unattended"}, profile="unattended")
+                ctx.agent_dir.mkdir(parents=True)
+                ctx.settings_path.write_text(json.dumps({"packages": prior}))
+                packages.plan(ctx)
+                snapshots = []
+                installs = []
+                stop_after = JEV_FORK
+
+                def interrupt(args: list[str], home: Path) -> None:
+                    if args[0] != "pi":
+                        return
+                    active = pi_settings_write(ctx, args)
+                    if args[1] == "install":
+                        snapshots.append(active)
+                        installs.append(args[2])
+                        if args[2] == stop_after:
+                            raise OSError("after settings write")
+
+                with mock.patch.object(external, "run", interrupt), mock.patch.object(external, "require"), \
+                        mock.patch.object(external, "capture", return_value=""):
+                    with self.assertRaisesRegex(OSError, "after settings write"):
+                        packages.apply(ctx)
+                    self.assertEqual(snapshots[-1], [JEV_FORK])
+                    snapshots.clear()
+                    stop_after = stop
+                    with self.assertRaisesRegex(OSError, "after settings write"):
+                        packages.restore(ctx)
+                    self.assertTrue(snapshots)
+                    self.assertFalse(any(snapshots), snapshots)
+                    stop_after = ""
+                    packages.restore(ctx)
+                    self.assertFalse(any(snapshots), snapshots)
+                    self.assertIn(JEV_SCOPED, installs, "a disabled settings seed is not an installed package")
+                    self.assertEqual(json.loads(ctx.settings_path.read_text())["packages"], prior)
+
+    def test_jev_fork_stays_out_of_automatic_bumps(self) -> None:
+        import runpy
+        updater = runpy.run_path(str(ROOT / "scripts/pi-pins.py"))
+        pins = updater["collect_pins"]()
+        name = "github.com/wayne930242/pi-jev-compaction"
+        self.assertIn(("git", name), [(pin.kind, pin.name) for pin in pins])
+        self.assertEqual(updater["FORK_BRANCHES"][name], "fix/jev-outbound-text")
+        self.assertFalse({name, "@lienat/pi-jev-compaction"} & {pin.name for pin in updater["select"](pins, [])})
 
     def test_package_identity_ignores_the_npm_version(self):
         agent = Path("/unused")
@@ -210,7 +627,9 @@ class PackageTests(unittest.TestCase):
             agent = home / ".pi/agent"
             agent.mkdir(parents=True)
             settings = agent / "settings.json"
-            settings.write_text(json.dumps({"packages": [old]}))
+            scoped = "npm:@lienat/pi-jev-compaction"
+            settings.write_text(json.dumps({"packages": [old, {"source": scoped},
+                                                       {"source": "git:github.com/wayne930242/pi-jev-compaction@old"}]}))
             removals = []
 
             def fake_run(args, _home):
@@ -227,7 +646,8 @@ class PackageTests(unittest.TestCase):
                     mock.patch.object(resources, "install_statechart"):
                 steps.install(home, skip_external=False, force=False)
             self.assertNotIn(old, json.loads(settings.read_text())["packages"])
-            self.assertNotIn(old, removals)
+            self.assertEqual(removals, [scoped])
+            self.assertNotIn({"source": scoped}, json.loads(settings.read_text())["packages"])
 
     def test_external_install_takes_retired_packages_off_disk(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -265,6 +685,84 @@ class PackageTests(unittest.TestCase):
         self.assertEqual([p for p in PACKAGES if p not in headless], packages.profile_dropped({"profile": "unattended"}))
         self.assertEqual(len(PACKAGES) - len(headless), len(UNATTENDED_DROPS), "every drop names a pinned package")
         self.assertEqual(packages.profile_dropped({}), [])
+
+    def test_claude_rules_opt_out_filters_the_package_and_composes_with_the_profile(self):
+        from pi_root.pins import CLAUDE_RULES_PACKAGE, PACKAGES
+        self.assertIn(CLAUDE_RULES_PACKAGE, packages.owned_packages({}))
+        self.assertIn(CLAUDE_RULES_PACKAGE, packages.owned_packages({"claude_rules": True}))
+        off = packages.owned_packages({"claude_rules": False})
+        self.assertNotIn(CLAUDE_RULES_PACKAGE, off)
+        self.assertEqual([CLAUDE_RULES_PACKAGE], packages.profile_dropped({"claude_rules": False}))
+        self.assertEqual(len(PACKAGES) - 1, len(off))
+        both = packages.owned_packages({"claude_rules": False, "profile": "unattended"})
+        self.assertNotIn(CLAUDE_RULES_PACKAGE, both)
+        self.assertEqual(len(both), len(packages.owned_packages({"profile": "unattended"})) - 1)
+
+    def test_claude_rules_installs_by_default_and_the_opt_out_removes_it_and_persists(self):
+        from pi_root.pins import CLAUDE_RULES_PACKAGE
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            settings = home / ".pi/agent/settings.json"
+            marker = home / ".pi/agent/.weihung-agent-root.json"
+
+            def installed() -> list:
+                return json.loads(settings.read_text())["packages"]
+
+            run_script("install.sh", home, "--skip-external", "--no-overlay")
+            self.assertIn(CLAUDE_RULES_PACKAGE, installed(), "the default install keeps the extension")
+
+            run_script("install.sh", home, "--skip-external", "--no-overlay", "--no-claude-rules")
+            self.assertNotIn(CLAUDE_RULES_PACKAGE, installed(), "the opt-out removes an entry an earlier install added")
+            self.assertIs(json.loads(marker.read_text())["claude_rules"], False)
+
+            run_script("install.sh", home, "--skip-external", "--no-overlay")
+            self.assertNotIn(CLAUDE_RULES_PACKAGE, installed(), "a bare run (the daily auto-update) keeps the opt-out")
+
+            run_script("install.sh", home, "--skip-external", "--no-overlay", "--claude-rules")
+            self.assertIn(CLAUDE_RULES_PACKAGE, installed(), "--claude-rules installs it again")
+            self.assertIs(json.loads(marker.read_text())["claude_rules"], True)
+
+    def test_a_fresh_opt_out_install_never_adds_claude_rules_and_uninstall_restores_a_prior_entry(self):
+        from pi_root.pins import CLAUDE_RULES_PACKAGE
+        prior = "npm:pi-code@0.0.1"
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            agent = home / ".pi/agent"
+            agent.mkdir(parents=True)
+            settings = agent / "settings.json"
+            run_script("install.sh", home, "--skip-external", "--no-overlay", "--no-claude-rules")
+            self.assertNotIn(CLAUDE_RULES_PACKAGE, json.loads(settings.read_text())["packages"])
+            run_script("uninstall.sh", home, "--skip-external")
+            self.assertNotIn(CLAUDE_RULES_PACKAGE, json.loads(settings.read_text()).get("packages", []))
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            agent = home / ".pi/agent"
+            agent.mkdir(parents=True)
+            settings = agent / "settings.json"
+            settings.write_text(json.dumps({"packages": [prior]}))
+            run_script("install.sh", home, "--skip-external", "--no-overlay", "--no-claude-rules")
+            self.assertNotIn(prior, json.loads(settings.read_text())["packages"])
+            run_script("uninstall.sh", home, "--skip-external")
+            self.assertIn(prior, json.loads(settings.read_text())["packages"], "uninstall puts back what the user had")
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            result = run_script("install.sh", home, "--skip-external", "--no-overlay", "--no-claude-rules", "--claude-rules", check=False)
+            self.assertNotEqual(result.returncode, 0, "the two flags cannot be combined")
+
+    def test_restore_installs_the_source_and_preserves_the_users_pi_code_filters(self) -> None:
+        prior = {"source": "npm:pi-code@0.0.1", "extensions": ["claude-rules"]}
+        with tempfile.TemporaryDirectory() as directory:
+            ctx = Context(Path(directory), {
+                "previous_packages": [prior], "claude_rules": False, "integration_installed": False,
+            })
+            ctx.agent_dir.mkdir(parents=True)
+            ctx.settings_path.write_text('{}')
+            with mock.patch.object(external, "run", side_effect=self.fake_install_run(ctx.settings_path, [])) as run:
+                packages.restore(ctx)
+            run.assert_called_once_with(["pi", "install", prior["source"]], ctx.home)
+            self.assertEqual(json.loads(ctx.settings_path.read_text())["packages"], [prior])
 
     def fake_install_run(self, settings: Path, removed: list[str]):
         real_run = external.run
@@ -320,7 +818,7 @@ class PackageTests(unittest.TestCase):
                 self.assertTrue((home / ".pi/agent/skills/pi-skills").is_symlink())
                 self.assertTrue((home / ".agents/skills/statechart/SKILL.md").is_file())
                 steps.install(home, skip_external=False, force=False, profile="unattended")
-            self.assertIn("npm:cc-safety-net@2.9.2", removed)
+            self.assertIn("npm:cc-safety-net@2.10.0", removed)
             self.assertNotIn("npm:pi-robot-hand@0.8.1", json.loads(settings.read_text())["packages"])
             self.assert_ttt_without_pi_skills(home)
 

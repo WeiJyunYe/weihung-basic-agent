@@ -93,7 +93,10 @@ from pathlib import Path
 
 install = sys.argv[1]
 sys.path.insert(0, str(Path(install).resolve().parent))
+from pi_root.configs import COMPACTION_OVERRIDES
 from pi_root.pins import BRIDGE_SOURCE, CLAUDE_RULES_SOURCE, PACKAGES
+sys.path.insert(0, str(Path(install).resolve().parents[1] / "tests"))
+from support.pi import expected_host_models
 
 
 def run(home, *args):
@@ -126,15 +129,15 @@ with tempfile.TemporaryDirectory() as directory:
     assert registry and all("@" in name[1:] for name in registry), registry
     assert {"source": "npm:@sherif-fanous/pi-catppuccin@0.3.0", "themes": ["themes/catppuccin-mocha.json"]} in settings["packages"], settings
     todo_ledger, = [pin for pin in PACKAGES if isinstance(pin, str) and pin.startswith("npm:pi-todo-ledger@")]
-    assert todo_ledger in sources and "npm:cc-safety-net@2.9.2" in sources, sources
+    assert todo_ledger in sources and "npm:cc-safety-net@2.10.0" in sources, sources
     assert not any(s.startswith("npm:@juicesharp/rpiv-todo@") for s in sources), sources
-    assert "npm:pi-codex-image-gen@0.3.2" in sources and "npm:pi-web-access@0.48.0" in sources, sources
+    assert "npm:pi-codex-image-gen@0.3.4" in sources and "npm:pi-web-access@0.49.0" in sources, sources
     robot_hand, = [pin for pin in PACKAGES if isinstance(pin, str) and pin.startswith("npm:pi-robot-hand@")]
     assert robot_hand in sources and not any("pi-secret-drop" in source for source in sources), sources
     assert not any("pi-phoenix-otel" in source for source in sources), sources
     assert "npm:@pify/memory@0.14.1" in sources, sources
-    assert "npm:pi-loop-monitor@0.2.8" in sources, sources
-    assert "npm:@narumitw/pi-goal@0.55.12" in sources, sources
+    assert [s for s in sources if s.split("@", 1)[0] in {"npm:pi-loop-monitor", "npm:pi-todo-monitor"}] == ["npm:pi-todo-monitor@0.2.0"], sources
+    assert "npm:@narumitw/pi-goal@0.58.2" in sources, sources
     assert {"source": CLAUDE_RULES_SOURCE, "extensions": ["extensions/claude-rules.ts"]} in settings["packages"], settings
     assert not any(s.startswith("npm:pi-todo@") or "pi-curated-themes" in s for s in sources), sources
     assert not {"defaultProvider", "defaultModel", "defaultThinkingLevel", "enabledModels"} & set(settings), settings
@@ -144,7 +147,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert settings["collapseChangelog"] is True, settings
     assert settings["terminal"]["showTerminalProgress"] is True, settings
     assert settings["terminal"]["images"] == "kitty", settings
-    assert settings["compaction"] == {"modelOverrides": {"claude-bridge/claude-opus-5-5": {"reserveTokens": 500000}, "claude-bridge/claude-sonnet-5-5": {"reserveTokens": 500000}}}, settings
+    assert settings["compaction"] == {"modelOverrides": COMPACTION_OVERRIDES}, settings
     assert "powerline" not in settings and "npm:pi-open-tui@0.4.10" in settings["packages"], settings
     mcp = json.loads((home / ".pi/agent/mcp-adapter.json").read_text())
     assert mcp["settings"] == {"hostConfigDiscovery": "on", "namespaceProxyTools": False}, mcp
@@ -158,7 +161,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert bridge == {"provider": {"systemPromptPreset": False}}, bridge
     config = json.loads((home / ".pi/agent/herdr-agents/config.json").read_text())
     repo_models = json.loads((Path(install).resolve().parents[1] / "pi/herdr-agents-models.json").read_text())
-    assert config == {"status": {"enabled": True}, "panes": {"mode": "split", "direction": "right"}, "models": repo_models}, config
+    assert config == {"status": {"enabled": True}, "panes": {"mode": "split", "direction": "right"}, "models": expected_host_models(repo_models)}, config
     assert not (home / ".pi/agent/herdr-agents/roles").exists()
     # Role models stay in config; the explicit Fable dispatch is the one exception.
     assert "claude-bridge/" not in text.replace('model: "claude-bridge/claude-fable-5-2"', "", 1)
@@ -243,7 +246,10 @@ from pathlib import Path
 
 install, uninstall = sys.argv[1:]
 sys.path.insert(0, str(Path(install).resolve().parent))
+from pi_root.configs import COMPACTION_OVERRIDES
 from pi_root.pins import BRIDGE_SOURCE
+sys.path.insert(0, str(Path(install).resolve().parents[1] / "tests"))
+from support.pi import expected_host_models
 
 
 def run(script, home, *args):
@@ -290,10 +296,11 @@ with tempfile.TemporaryDirectory() as directory:
     installed_bridge = json.loads(bridge_path.read_text())
     assert installed_bridge == {"startupNoticeShown": "2026-09-25", "provider": {"reportApiCost": True, "systemPromptPreset": False}}, installed_bridge
     repo_models = json.loads((Path(install).resolve().parents[1] / "pi/herdr-agents-models.json").read_text())
-    assert json.loads(config.read_text())["models"] == repo_models, "--force replaces the user's herdr-agents models"
+    assert json.loads(config.read_text())["models"] == expected_host_models(repo_models), "--force replaces the user's herdr-agents models"
     assert json.loads((agent / "settings.json").read_text())["enabledModels"] == ["user/model"], "pi's model settings are the user's"
     installed_compaction = json.loads((agent / "settings.json").read_text())["compaction"]
-    assert installed_compaction == {"keepRecentTokens": 30000, "modelOverrides": {"user/big": {"reserveTokens": 1}, "claude-bridge/claude-opus-5-5": {"reserveTokens": 500000}, "claude-bridge/claude-sonnet-5-5": {"reserveTokens": 500000}}}, installed_compaction
+    assert installed_compaction == {"keepRecentTokens": 30000, "modelOverrides": {
+        "user/big": {"reserveTokens": 1}, **COMPACTION_OVERRIDES}}, installed_compaction
     run(uninstall, home)
     assert (agent / "AGENTS.md").read_text() == "user instructions\n"
     settings = json.loads((agent / "settings.json").read_text())
