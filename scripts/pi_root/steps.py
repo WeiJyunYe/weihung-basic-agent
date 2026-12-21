@@ -4,7 +4,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
-from . import agy, agy_config, configs, instructions, overlay_tools, packages, tower_mode, unattended
+from . import agy, agy_config, configs, instructions, orca_skills, overlay_tools, packages, tower_mode, unattended
 from .context import Context
 from .jsonfile import read_json
 from .paths import MARKER, overlay_root
@@ -20,6 +20,7 @@ class Step(NamedTuple):
 # order of files a fresh install creates. Restoring only reassigns or removes keys, so reverse order leaves it alone.
 STEPS = (
     Step("instructions", instructions.apply, instructions.restore),
+    Step("orca-skills", orca_skills.apply, orca_skills.restore),
     Step("mcp-adapter", configs.apply_mcp, configs.restore_mcp),
     Step("pi-lens", configs.retire_lens, configs.restore_lens),
     Step("open-tui", configs.apply_open_tui, configs.restore_open_tui),
@@ -44,15 +45,18 @@ STEPS = (
 
 
 def install(home: Path, skip_external: bool, force: bool, profile: str | None = None,
-            *, claude_rules: bool | None = None, models_file: Path | None = None, no_models_file: bool = False) -> None:
+            *, claude_rules: bool | None = None, herdr_enabled: bool | None = None, with_orca: bool = False,
+            models_file: Path | None = None, no_models_file: bool = False) -> None:
     marker = home / MARKER
     state = read_json(marker)
     # A run without --profile keeps the recorded one, so the scheduled bare install never reverts an unattended box.
     profile = profile or state.get("profile", unattended.DEFAULT)
     source = configs.load_models(state, models_file, no_models_file, profile)
     ctx = Context(home, state, skip_external, force, first_install=not marker.exists(), profile=profile,
-                  model_source=source)
+                  model_source=source, with_orca=with_orca and not unattended.is_unattended(profile))
     ctx.state["profile"] = profile
+    if herdr_enabled is not None:
+        ctx.state["herdr_enabled"] = herdr_enabled
     # The claude-rules extension installs by default; --no-claude-rules records the opt-out, and a run without either flag keeps the recorded choice.
     if claude_rules is not None:
         ctx.state["claude_rules"] = claude_rules
@@ -70,13 +74,21 @@ def install(home: Path, skip_external: bool, force: bool, profile: str | None = 
         ctx.save()
 
 
-def uninstall(home: Path, skip_external: bool) -> None:
+def uninstall_preflight(home: Path, skip_external: bool) -> Context | None:
     marker = home / MARKER
     if not marker.exists():
-        return
+        return None
     state = read_json(marker)
-    ctx = Context(home, state, skip_external, profile=state.get("profile", unattended.DEFAULT))
+    if not skip_external:
+        packages.require_herdr_for_restore(state)
+    return Context(home, state, skip_external, profile=state.get("profile", unattended.DEFAULT))
+
+
+def uninstall(home: Path, skip_external: bool) -> None:
+    ctx = uninstall_preflight(home, skip_external)
+    if ctx is None:
+        return
     for step in reversed(STEPS):
         step.restore(ctx)
-    marker.unlink()
+    (home / MARKER).unlink()
 

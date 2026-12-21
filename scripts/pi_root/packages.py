@@ -22,13 +22,11 @@ from .pins import (
     ANCHORLOOP_PACKAGE,
     CLAUDE_RULES_PACKAGE,
     HERDR_PLUGINS,
-    JEV_ORIGINAL,
-    JEV_RETIRED,
-    JEV_SOURCE,
     MONITOR_PACKAGE,
     PACKAGES,
     PINNED_GIT,
     PLAYWRITER,
+    RETIRED_COMPACTION,
     RETIRED_SOURCES,
     UPSTREAM_MONITOR,
 )
@@ -264,6 +262,13 @@ SCRIPTED_CLIS = ("agent-desktop",)
 HERDR_WEB_UI_ID = "devswha.herdr-web-ui"
 
 
+def require_herdr_for_restore(state: State) -> None:
+    # Legacy markers assume integration ownership, but only explicit plugin ownership triggers a lookup.
+    if (state.get("integration_installed", True) or not state.get("herdr_web_ui_preinstalled", True)
+            or any(not state.get(key, True) for _, _, _, key in HERDR_PLUGINS)):
+        external.require("herdr", "put herdr back on PATH and retry uninstall to remove the integration or plugins Basic installed")
+
+
 def retire_herdr_web_ui(ctx: Context) -> None:
     if "herdr_web_ui_preinstalled" not in ctx.state:
         return
@@ -295,36 +300,15 @@ def install_herdr_plugins(ctx: Context) -> None:
         external.run(["herdr", "plugin", "install", repo, "--ref", ref, "--yes"], ctx.home)
 
 
-def prepare_jev(ctx: Context) -> None:
-    """Seed the disabled entry before pi install: pi preserves filters but adds new sources unfiltered."""
-    settings = read_json(ctx.settings_path)
-    original = package_id(JEV_ORIGINAL, ctx.agent_dir)
-    fork = package_id(JEV_SOURCE, ctx.agent_dir)
-    entries: list[Package] = []
-    retired = None
-    for entry in settings.get("packages", []):
-        identity = package_id(entry, ctx.agent_dir)
-        # Even an exact source may point at an old checkout. Pi persists the fork after checking out its ref.
-        if identity in (original, fork):
-            continue
-        if identity == JEV_RETIRED:
-            retired = package_source(entry)
-            continue
-        entries.append(entry)
-    entries.append(JEV_ORIGINAL)
-    if retired:
-        # Keep the source available to pi remove, but never active alongside the fork.
-        entries.append({"source": retired, "extensions": []})
-    settings["packages"] = entries
-    write_json(ctx.settings_path, settings)
-    if retired:
-        external.run(["pi", "remove", retired], ctx.home)
-
-
 def install_pins(ctx: Context, pinned: list[Package]) -> None:
     """Switch monitors before pi can persist the fork alongside the upstream package."""
     settings = read_json(ctx.settings_path)
-    current = settings.get("packages", [])
+    entries = settings.get("packages", [])
+    # Drop all variants in one write before pi can persist a stale checkout or a shadowed, unfiltered alias.
+    current = [p for p in entries if package_id(p, ctx.agent_dir) not in RETIRED_COMPACTION]
+    if len(current) != len(entries):
+        settings["packages"] = current
+        write_json(ctx.settings_path, settings)
     previous = user_monitor(ctx, current)
     others: list[Package] = []
     active: dict[str, tuple[int, Package]] = {}
@@ -366,7 +350,9 @@ def apply(ctx: Context) -> None:
     headless = unattended.is_unattended(ctx.profile)
     pinned = owned_packages(state)
     if not ctx.skip_external:
-        external.require("herdr", "install herdr first; the pi integration, the Straw Boss plugins and the agents all need it")
+        herdr_enabled = state.get("herdr_enabled", True)
+        if herdr_enabled:
+            external.require("herdr", "install Herdr first or pass --no-herdr to skip its integration and plugins")
         # pi's own installer keeps pi in agent_dir/install and updates it with `pi update --self`; a second npm copy
         # would sit beside it at another version, so only a machine without that install gets pi from npm.
         if not (agent_dir / "install/current-version").is_file():
@@ -380,12 +366,12 @@ def apply(ctx: Context) -> None:
                 name = npm_name(spec)
                 allow = [f"--allow-scripts={name}"] if name in SCRIPTED_CLIS else []
                 external.run(["npm", "install", "-g", spec, *allow], home)
-        external.run(["herdr", "integration", "install", "pi"], home)
-        state["integration_installed"] = True
-        ctx.save()
-        retire_herdr_web_ui(ctx)
-        install_herdr_plugins(ctx)
-        prepare_jev(ctx)
+        if herdr_enabled:
+            external.run(["herdr", "integration", "install", "pi"], home)
+            state["integration_installed"] = True
+            ctx.save()
+            retire_herdr_web_ui(ctx)
+            install_herdr_plugins(ctx)
         install_pins(ctx, pinned)
         for package in state["retired_packages"]:
             settings = read_json(settings_path)
@@ -436,16 +422,12 @@ def apply(ctx: Context) -> None:
 
 
 def restore_installs(ctx: Context, pending: list[Package]) -> None:
-    """Pi writes settings on each install. Publish the user's Jev filters only after every install succeeds."""
-    settings = read_json(ctx.settings_path)
-    current = settings.get("packages", [])
-    jev = {package_id(JEV_ORIGINAL, ctx.agent_dir), package_id(JEV_SOURCE, ctx.agent_dir), JEV_RETIRED}
-    # Disable present checkouts as well as sources about to be added. Pi retains those filters on ref changes.
-    sources = {package_id(value, ctx.agent_dir): package_source(value) for value in [*current, *pending]
-               if package_id(value, ctx.agent_dir) in jev}
+    """Pi writes settings on each install. Keep retired extensions disabled until all user filters can be restored."""
+    sources = [package_source(p) for p in pending if package_id(p, ctx.agent_dir) in RETIRED_COMPACTION]
     if sources:
-        settings["packages"] = [value for value in current if package_id(value, ctx.agent_dir) not in jev]
-        settings["packages"].extend({"source": source, "extensions": []} for source in sources.values())
+        settings = read_json(ctx.settings_path)
+        settings["packages"] = [p for p in settings.get("packages", []) if package_id(p, ctx.agent_dir) not in RETIRED_COMPACTION]
+        settings["packages"].extend({"source": source, "extensions": []} for source in sources)
         write_json(ctx.settings_path, settings)
     for value in pending:
         external.run(["pi", "install", package_source(value)], ctx.home)
@@ -465,13 +447,13 @@ def restore(ctx: Context) -> None:
     managed_packages = owned_packages(state) + local_packages(state) + ([state["herdr_agents"]] if state.get("herdr_agents") else [])
     # A failed switch leaves the old pin in settings even though it is no longer in PACKAGES.
     managed_packages.append(LEGACY_MONITOR_PIN)
+    # Direct uninstall of an older installation still owns its compaction packages, at their installed refs.
+    managed_packages.extend(p for p in unique_packages(installed, agent_dir) if package_id(p, agent_dir) in RETIRED_COMPACTION)
     optional = [state[key] for key in plugin_keys(state) if state.get(key)]
     owned = {package_id(value, agent_dir) for value in managed_packages} - prior.keys()
     pending: list[Package] = []
-    fork = package_id(JEV_SOURCE, agent_dir)
     if not ctx.skip_external:
         installed_ids = {package_id(value, agent_dir) for value in installed}
-        disabled = {package_id(value, agent_dir) for value in installed if isinstance(value, dict) and value.get("extensions") == []}
         for package in managed_packages:
             identity = package_id(package, agent_dir)
             if identity in owned and identity in installed_ids:
@@ -479,6 +461,7 @@ def restore(ctx: Context) -> None:
                     external.run_optional_plugin("remove", home, package_source(package))
                 else:
                     external.run(["pi", "remove", package_source(package)], home)
+        # Uninstall follows ownership, even if a later install opted out of Herdr.
         if state.get("integration_installed", True):
             external.run(["herdr", "integration", "uninstall", "pi"], home)
         retire_herdr_web_ui(ctx)
@@ -490,22 +473,20 @@ def restore(ctx: Context) -> None:
         for spec, preinstalled in GLOBAL_CLIS:
             if not state.get(preinstalled, True):
                 external.run(["npm", "uninstall", "-g", npm_name(spec)], home)
-        # Git refs share a checkout. A disabled Jev declaration may also be a seed from an interrupted restore.
+        # A compaction entry may still point to a managed checkout or be a seed from an interrupted restore.
         for identity, value in prior.items():
             changed_ref = identity in PINNED_GIT and package_source(value) != PINNED_GIT[identity]
-            seeded = identity in (fork, JEV_RETIRED) and identity in disabled
-            if identity in installed_ids and (changed_ref or seeded):
+            if identity in installed_ids and (changed_ref or identity in RETIRED_COMPACTION):
                 pending.append(value)
     settings = read_json(settings_path)
     # A package the user declared before install keeps the spec they wrote, not the pinned one.
     settings["packages"] = [prior.get(package_id(package, agent_dir), package) for package in settings.get("packages", [])
                             if package_id(package, agent_dir) not in owned]
-    # Retirement may have captured a managed monitor. Restore only the user's declaration, with its filters.
-    retired = [p for p in state.get("retired_packages", []) if package_id(p, agent_dir) not in MONITOR_IDS]
-    # Preparation can leave the Jev fork absent until pi install succeeds. The first original declaration
-    # takes precedence over any shadowed alias recorded as retired, just as it did in pi.
+    # Retirement may have captured managed entries or shadowed aliases. Restore only the user's first declaration.
+    prior_only = MONITOR_IDS.union(RETIRED_COMPACTION)
+    retired = [p for p in state.get("retired_packages", []) if package_id(p, agent_dir) not in prior_only]
     dropped_ids = {package_id(package, agent_dir) for package in profile_dropped(state)}
-    displaced = [value for identity, value in prior.items() if identity == fork or identity in dropped_ids | MONITOR_IDS]
+    displaced = [value for identity, value in prior.items() if identity in dropped_ids | prior_only]
     restored = {package_id(value, agent_dir) for value in settings["packages"]}
     for package in unique_packages([*displaced, *retired], agent_dir):
         if package_id(package, agent_dir) not in restored:
